@@ -32,6 +32,10 @@ thread_local! {
     /// When true, the ExecutorStart hook skips the DML-on-compressed check.
     /// Used by internal operations like deltax_decompress_partition.
     static DML_BYPASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// Whether the planner-cache relcache callback has been registered in this
+    /// backend (one-shot, like `METADATA_CB_REGISTERED` in `segments.rs`).
+    static HOOK_CB_REGISTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub fn invalidate_compressed_cache() {
@@ -40,6 +44,37 @@ pub fn invalidate_compressed_cache() {
     META_COLS_CACHE.with(|cache| cache.borrow_mut().clear());
     cost::invalidate_caches();
     super::exec::segments::invalidate_colstats_cache();
+}
+
+/// Relcache-invalidation callback: drop `META_COLS_CACHE` and
+/// `COMPRESSED_CACHE` on any relcache invalidation, so a `segment_by` change
+/// made by another session (which broadcasts an invalidation for the parent
+/// table) is seen here before the next planner gate reads the cached columns
+/// (FB-0286). `COMPRESSED_CACHE` goes with it because recompressing a
+/// partition gives it a new companion table OID. Both are cleared with short
+/// borrows only (no catalog access while one is held), so this is safe to run
+/// from inside an invalidation. Mirrors `segments::metadata_relcache_callback`.
+#[pg_guard]
+unsafe extern "C-unwind" fn hook_caches_relcache_callback(
+    _arg: pg_sys::Datum,
+    _relid: pg_sys::Oid,
+) {
+    COMPRESSED_CACHE.with(|cache| cache.borrow_mut().clear());
+    META_COLS_CACHE.with(|cache| cache.borrow_mut().clear());
+}
+
+fn ensure_hook_callback_registered() {
+    HOOK_CB_REGISTERED.with(|c| {
+        if !c.get() {
+            unsafe {
+                pg_sys::CacheRegisterRelcacheCallback(
+                    Some(hook_caches_relcache_callback),
+                    pg_sys::Datum::from(0u32),
+                );
+            }
+            c.set(true);
+        }
+    });
 }
 
 /// Look up the companion OID for a partition's heap OID, using
@@ -61,6 +96,10 @@ unsafe fn cached_companion_for_rel(rel_oid: pg_sys::Oid) -> pg_sys::Oid {
 /// for a parent relation OID, cached thread-locally. Returns `None` if
 /// the relation isn't registered in `deltax.deltax_deltatable`.
 unsafe fn get_meta_cols(parent_oid: pg_sys::Oid) -> Option<(String, Vec<String>)> {
+    // FB-0286: ensure this backend's relcache callback is registered before
+    // populating META_COLS_CACHE so cross-backend metadata changes (e.g.
+    // segment_by / schema alters) invalidate the cache cleanly.
+    ensure_hook_callback_registered();
     if let Some(v) = META_COLS_CACHE.with(|cache| cache.borrow().get(&parent_oid).cloned()) {
         if v.0.is_empty() {
             return None;
