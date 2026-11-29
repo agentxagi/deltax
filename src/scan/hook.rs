@@ -2913,6 +2913,11 @@ pub unsafe extern "C-unwind" fn deltax_create_upper_paths(
 
             match func_name {
                 "sum" => {
+                    // FB-0298: SUM(DISTINCT x) cannot be aggregated from segment
+                    // sums without tracking per-value uniqueness; bail out to PG heap.
+                    if is_distinct {
+                        return;
+                    }
                     classified_aggs.push(path::AggSpec {
                         agg_type: AggType::Sum,
                         col_idx,
@@ -2929,6 +2934,10 @@ pub unsafe extern "C-unwind" fn deltax_create_upper_paths(
                     }
                 }
                 "avg" => {
+                    // FB-0298: AVG(DISTINCT x) likewise cannot use segment averages; bail out.
+                    if is_distinct {
+                        return;
+                    }
                     classified_aggs.push(path::AggSpec {
                         agg_type: AggType::Avg,
                         col_idx,
@@ -4340,42 +4349,16 @@ pub unsafe extern "C-unwind" fn deltax_create_upper_paths(
                         break;
                     }
                 }
-                // If not found by pointer, match by aggfnoid + aggstar
+                // FB-0297 / FB-0293: compare the FULL Aggref node via pg_sys::equal()
+                // so aggdistinct, aggfilter, args and aggorder all match exactly.
                 if agg_idx.is_none() {
                     for (i, &ar) in aggrefs.iter().enumerate() {
-                        if (*ar).aggfnoid == (*aggref_node).aggfnoid
-                            && (*ar).aggstar == (*aggref_node).aggstar
-                        {
-                            // For non-star, also match args
-                            if (*ar).aggstar {
-                                agg_idx = Some(i);
-                                break;
-                            }
-                            // Match by column: compare first arg's Var
-                            let ar_args = (*ar).args;
-                            let h_args = (*aggref_node).args;
-                            if !ar_args.is_null()
-                                && !h_args.is_null()
-                                && (*ar_args).length == 1
-                                && (*h_args).length == 1
-                            {
-                                let ar_te =
-                                    pg_sys::list_nth(ar_args, 0) as *const pg_sys::TargetEntry;
-                                let h_te =
-                                    pg_sys::list_nth(h_args, 0) as *const pg_sys::TargetEntry;
-                                let ar_expr = (*ar_te).expr as *const pg_sys::Node;
-                                let h_expr = (*h_te).expr as *const pg_sys::Node;
-                                if (*ar_expr).type_ == pg_sys::NodeTag::T_Var
-                                    && (*h_expr).type_ == pg_sys::NodeTag::T_Var
-                                {
-                                    let ar_var = ar_expr as *const pg_sys::Var;
-                                    let h_var = h_expr as *const pg_sys::Var;
-                                    if (*ar_var).varattno == (*h_var).varattno {
-                                        agg_idx = Some(i);
-                                        break;
-                                    }
-                                }
-                            }
+                        if pg_sys::equal(
+                            ar as *const _ as *const core::ffi::c_void,
+                            aggref_node as *const _ as *const core::ffi::c_void,
+                        ) {
+                            agg_idx = Some(i);
+                            break;
                         }
                     }
                 }
