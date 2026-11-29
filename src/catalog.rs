@@ -343,10 +343,22 @@ pub fn update_deltatable_compression(
             ],
         )?;
     }
+    // FB-0286: broadcast a relcache invalidation for the parent deltatable so
+    // every backend drops its thread-local META_COLS_CACHE entry.
+    if let Ok(Some(parent_oid)) = client
+        .select(
+            "SELECT format('%I.%I', schema_name, table_name)::regclass::oid
+             FROM deltax.deltax_deltatable WHERE id = $1",
+            Some(1),
+            &[deltatable_id.into()],
+        )
+        .and_then(|t| t.first().get_one::<pg_sys::Oid>())
+    {
+        unsafe { pg_sys::CacheInvalidateRelcacheByRelid(parent_oid) };
+    }
+    crate::scan::invalidate_compressed_cache();
     Ok(())
 }
-
-/// Set the compress_after interval for a deltatable.
 pub fn set_compress_after(
     client: &mut SpiClient,
     deltatable_id: i32,

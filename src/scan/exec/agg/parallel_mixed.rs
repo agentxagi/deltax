@@ -3135,7 +3135,7 @@ unsafe fn mixed_speculative_topn(
                 .unwrap_or(0);
             let all_tied = merged.len() >= limit && merged.iter().all(|&(v, _)| v == nth_value);
 
-            pgrx::log!(
+            pgrx::debug1!(
                 "pg_deltax mixed speculative top-N failed: candidates={} k={} floor_sum={} all_tied={}",
                 merged.len(),
                 k,
@@ -4070,7 +4070,7 @@ pub(super) unsafe fn dispatch_parallel_mixed_path(
             let mut counts: Vec<u32> = sample_counts.into_values().collect();
             let floor = pick_count_floor(&mut counts, topn_limit as usize);
             filter.set_threshold(floor);
-            pgrx::log!(
+            pgrx::debug1!(
                 "pg_deltax mixed: count-floor pass1 rows={} nd_hint={} sampled_keys={} floor={} pass1_ms={}",
                 total_rows,
                 nd_hint,

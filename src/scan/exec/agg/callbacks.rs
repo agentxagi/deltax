@@ -1766,7 +1766,7 @@ pub(crate) unsafe extern "C-unwind" fn end_agg_scan(node: *mut pg_sys::CustomSca
         if !state_ptr.is_null() {
             let state = Box::from_raw(state_ptr);
             let total_us = state.wall_us;
-            pgrx::log!(
+            pgrx::debug1!(
                 "pg_deltax DeltaXAgg timing: total={:.1}ms  metadata={:.1}ms  heap_scan={:.1}ms  [detoast={:.1}ms]  \
                  decompress={:.1}ms  agg={:.1}ms  merge={:.1}ms  finalize={:.1}ms  topn_select={:.1}ms  | \
                  workers={} segments={} rows_processed={} groups={} result_rows={} topn_limit={} bare_limit={} f8_preselected={}",
