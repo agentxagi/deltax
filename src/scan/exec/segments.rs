@@ -2923,7 +2923,7 @@ pub(super) unsafe fn load_segments_heap(
                     let cache = cache.borrow();
                     let cache_size = cache.len();
                     let has_oid = cache.keys().any(|&(oid, _)| oid == colstats_oid);
-                    pgrx::log!(
+                    pgrx::debug1!(
                         "colstats_cache: oid={:?} remaining_uncached={} cache_entries={} has_oid={}",
                         colstats_oid,
                         needed_col_idxs.len(),
@@ -3540,7 +3540,7 @@ pub(super) unsafe fn load_segments_heap(
             }
         }
 
-        pgrx::log!(
+        pgrx::debug1!(
             "load_segments_heap phase1: segments={} skipped={} (minmax={} bloom={} valbitmap={}) heap_getnext={:.1}ms deform={:.1}ms",
             segments.len(),
             segments_skipped,
@@ -3830,7 +3830,7 @@ pub(super) unsafe fn load_segments_heap(
 
         accumulate_scan_buf_stats(&buf_stats);
 
-        pgrx::log!(
+        pgrx::debug1!(
             "load_segments_heap phase2: segments={} skipped={} detoast={:.1}ms",
             segments.len(),
             segments_skipped,

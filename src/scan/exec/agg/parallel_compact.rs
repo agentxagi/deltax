@@ -1878,7 +1878,7 @@ unsafe fn compact_speculative_topn(
             // can be huge → skip speculative and go straight to full merge.
             let phase2_ops = candidate_set.len() as u64 * partial_results.len() as u64;
             if phase2_ops > 10_000_000 {
-                pgrx::log!(
+                pgrx::debug1!(
                     "pg_deltax speculative top-N skipped: phase2 too expensive \
                          (candidates={} × results={} = {} ops)",
                     candidate_set.len(),
@@ -2238,7 +2238,7 @@ unsafe fn compact_speculative_topn(
                 let all_tied = merged.len() >= limit && merged.iter().all(|&(v, _)| v == nth_value);
 
                 let spec_fail_us = t_spec.elapsed().as_micros() as u64;
-                pgrx::log!(
+                pgrx::debug1!(
                     "pg_deltax speculative top-N failed: candidates={} k={} nth={} floor_sum={} all_tied={} (wasted {:.1}ms)",
                     merged.len(),
                     k,
@@ -3146,7 +3146,7 @@ pub(super) unsafe fn dispatch_parallel_compact_path(
             let mut counts: Vec<u32> = sample_counts.into_values().collect();
             let floor = pick_count_floor(&mut counts, topn_limit as usize);
             filter.set_threshold(floor);
-            pgrx::log!(
+            pgrx::debug1!(
                 "pg_deltax compact: count-floor pass1 rows={} nd_hint={} sampled_keys={} floor={} pass1_ms={}",
                 total_rows,
                 nd_hint,

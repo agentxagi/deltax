@@ -356,6 +356,10 @@ unsafe fn cached_companion_for_rel(rel_oid: pg_sys::Oid) -> pg_sys::Oid {
 /// configuration for a parent relation OID, cached thread-locally. Returns
 /// `None` if the relation isn't registered in `deltax.deltax_deltatable`.
 unsafe fn get_meta_cols(parent_oid: pg_sys::Oid) -> Option<(String, Vec<String>, Vec<String>)> {
+    // FB-0286: ensure this backend's relcache callback is registered before
+    // populating META_COLS_CACHE so cross-backend metadata changes (e.g.
+    // segment_by / order_by / schema alters) invalidate the cache cleanly.
+    ensure_hook_callback_registered();
     if let Some(v) = META_COLS_CACHE.with(|cache| cache.borrow().get(&parent_oid).cloned()) {
         if v.0.is_empty() {
             return None;

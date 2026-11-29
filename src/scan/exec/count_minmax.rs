@@ -586,7 +586,7 @@ pub(super) unsafe extern "C-unwind" fn end_count_scan(node: *mut pg_sys::CustomS
         if !state_ptr.is_null() {
             let state = Box::from_raw(state_ptr);
             let total_us = state.metadata_us + state.heap_scan_us;
-            pgrx::log!(
+            pgrx::debug1!(
                 "pg_deltax DeltaXCount timing: total={:.1}ms  metadata={:.1}ms  heap_scan={:.1}ms  | \
                  total_count={} segments={}",
                 total_us as f64 / 1000.0,
@@ -1355,7 +1355,7 @@ pub(super) unsafe extern "C-unwind" fn end_minmax_scan(node: *mut pg_sys::Custom
                     format!("{}({})=null={}", agg_name, r.col_name, r.is_null)
                 })
                 .collect();
-            pgrx::log!(
+            pgrx::debug1!(
                 "pg_deltax DeltaXMinMax timing: total={:.1}ms  metadata={:.1}ms  heap_scan={:.1}ms  | \
                  {} segments={}",
                 total_us as f64 / 1000.0,
