@@ -342,3 +342,54 @@ def test_by_value_and_null_constants_in_select_list_stay_on_deltaxagg(db):
         db, "SELECT NULL::text, grp, count(*) FROM {t} GROUP BY grp ORDER BY grp"
     )
     assert got == want
+
+
+_LITERAL = "literal-de-teste-" + "x" * 40
+_TEXT_CONSTANT = f"SELECT '{_LITERAL}'::text AS k, grp, count(*) FROM {{t}} GROUP BY grp"
+
+
+def test_text_constant_survives_a_cursor_fetched_in_a_later_message(db):
+    # DECLARE plans in the MessageContext of its own message and copies the
+    # plan; the FETCH comes in another message. The plan used to hold the
+    # address of the constant in the planner's copy of the query, freed by
+    # then: every row came back with k = ''. The plan is checked first so that
+    # a regression fails here and does not run the freed-memory path.
+    _seed(db)
+    assert "DeltaXAgg" not in _plan(db, _TEXT_CONSTANT)
+    want = db.execute(_TEXT_CONSTANT.format(t="gk_t_ref") + " ORDER BY grp").fetchall()
+    busy = "SELECT 1 WHERE 1 IN (" + ",".join(str(i) for i in range(20000)) + ")"
+    for _ in range(5):
+        db.execute("DECLARE cur NO SCROLL CURSOR FOR " + _TEXT_CONSTANT.format(t="gk_t"))
+        for _ in range(3):  # messages in between allocate and free memory
+            db.execute(busy).fetchall()
+        got = db.execute("FETCH ALL FROM cur").fetchall()
+        db.execute("CLOSE cur")
+        assert sorted(got) == want
+        assert {k for k, _, _ in got} == {_LITERAL}
+
+
+def test_text_constant_in_a_plpgsql_loop(db):
+    # A plpgsql FOR loop keeps its plan across calls; the third call used to
+    # return the constant wrong (and, in one run, took the backend down).
+    _seed(db)
+    assert "DeltaXAgg" not in _plan(db, _TEXT_CONSTANT)
+    db.execute(
+        "CREATE FUNCTION pg_temp.gk_text_constant() RETURNS SETOF text LANGUAGE plpgsql AS $$"
+        " DECLARE r record;"
+        " BEGIN FOR r IN " + _TEXT_CONSTANT.format(t="gk_t") + " LOOP RETURN NEXT r.k; END LOOP; END $$"
+    )
+    for _ in range(8):
+        rows = db.execute("SELECT * FROM pg_temp.gk_text_constant()").fetchall()
+        assert [r[0] for r in rows] == [_LITERAL] * 4
+
+
+def test_order_by_collate_of_the_group_key(db):
+    # `ORDER BY g COLLATE "C"` is not the GROUP BY key itself (a CollateExpr over
+    # it): a resjunk entry that is neither an aggregate of the SELECT list nor a
+    # GROUP BY key. It took the backend down (SIGSEGV) through DeltaXAgg.
+    _seed(db)
+    sql = 'SELECT grp, count(*) FROM {t} GROUP BY grp ORDER BY grp COLLATE "C"'
+    assert "DeltaXAgg" not in _plan(db, sql)
+    got, want = _both(db, sql)
+    assert got == want
+
