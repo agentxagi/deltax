@@ -347,7 +347,7 @@ pub fn update_deltatable_compression(
     // every backend drops its thread-local META_COLS_CACHE entry.
     if let Ok(Some(parent_oid)) = client
         .select(
-            "SELECT format('%I.%I', schema_name, table_name)::regclass::oid
+            "SELECT to_regclass(format('%I.%I', schema_name, table_name))::oid
              FROM deltax.deltax_deltatable WHERE id = $1",
             Some(1),
             &[deltatable_id.into()],

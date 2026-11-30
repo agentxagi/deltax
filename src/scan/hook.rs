@@ -87,6 +87,10 @@ unsafe fn cached_companion_for_rel(rel_oid: pg_sys::Oid) -> pg_sys::Oid {
     {
         return oid;
     }
+    // A connection that only ever touched uncompressed partitions caches
+    // `InvalidOid` here; without the callback registered before the entry is
+    // stored, nothing drops it when another session compresses the partition.
+    ensure_hook_callback_registered();
     let oid = unsafe { check_compressed_partition(rel_oid) };
     COMPRESSED_CACHE.with(|c| c.borrow_mut().insert(rel_oid, oid));
     oid
