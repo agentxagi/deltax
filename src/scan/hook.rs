@@ -2140,6 +2140,35 @@ pub unsafe extern "C-unwind" fn deltax_create_upper_paths(
             return;
         }
 
+        // FB-0297 (part B): an ORDER BY aggregate that is not in the SELECT
+        // list (`ORDER BY count(*)` over `SELECT sum(x)`) is a resjunk target
+        // entry. The classifier above skips resjunk entries, but PostgreSQL
+        // still expects the scan to produce that aggregate (it is in the
+        // grouping target), so the output map names an aggregate the plan
+        // never computed and the executor fails with "index out of bounds".
+        // Hand such queries back to PostgreSQL. Only a resjunk Aggref that no
+        // SELECT-list aggregate equals gets here; `ORDER BY sum(x) + 1` over
+        // `SELECT sum(x)` keeps its DeltaXAgg path.
+        for i in 0..nentries {
+            let te = pg_sys::list_nth(tlist, i) as *const pg_sys::TargetEntry;
+            if te.is_null() || !(*te).resjunk {
+                continue;
+            }
+            let mut junk_aggrefs: Vec<*const pg_sys::Aggref> = Vec::new();
+            collect_aggrefs_in_expr((*te).expr as *const pg_sys::Node, &mut junk_aggrefs);
+            for junk in junk_aggrefs {
+                let in_select_list = aggrefs.iter().any(|&ar| {
+                    pg_sys::equal(
+                        ar as *const _ as *const core::ffi::c_void,
+                        junk as *const _ as *const core::ffi::c_void,
+                    )
+                });
+                if !in_select_list {
+                    return;
+                }
+            }
+        }
+
         // Extract companion OIDs from the cheapest input path
         let cheapest = (*input_rel).cheapest_total_path;
         if cheapest.is_null() {
@@ -4229,12 +4258,15 @@ pub unsafe extern "C-unwind" fn deltax_create_upper_paths(
                                         break;
                                     }
                                 }
-                                // Fallback: match by aggfnoid + aggstar
+                                // Fallback: the same aggregate by value (function,
+                                // arguments, FILTER, DISTINCT). Matching on function
+                                // and `count(*)` alone took `sum(a)` for `sum(b)`.
                                 if sort_agg_idx.is_none() {
                                     for (i, &ar) in aggrefs.iter().enumerate() {
-                                        if (*ar).aggfnoid == (*sort_aggref).aggfnoid
-                                            && (*ar).aggstar == (*sort_aggref).aggstar
-                                        {
+                                        if pg_sys::equal(
+                                            ar as *const _ as *const core::ffi::c_void,
+                                            sort_aggref as *const _ as *const core::ffi::c_void,
+                                        ) {
                                             sort_agg_idx = Some(i);
                                             break;
                                         }
