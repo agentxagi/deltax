@@ -2662,7 +2662,7 @@ unsafe fn mixed_speculative_topn(
                 .unwrap_or(0);
             let all_tied = merged.len() >= limit && merged.iter().all(|&(v, _)| v == nth_value);
 
-            pgrx::log!(
+            pgrx::debug1!(
                 "pg_deltax mixed speculative top-N failed: candidates={} k={} floor_sum={} all_tied={}",
                 merged.len(),
                 k,

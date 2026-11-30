@@ -1381,7 +1381,7 @@ unsafe fn exec_topn_two_pass(
             let num_plan_quals = (*plan_qual).length as usize;
             let num_batch_quals = state.batch_quals.len();
             if num_plan_quals > num_batch_quals {
-                pgrx::log!(
+                pgrx::debug1!(
                     "pg_deltax topn: disabled (plan_quals={} > batch_quals={})",
                     num_plan_quals,
                     num_batch_quals,
@@ -1397,7 +1397,7 @@ unsafe fn exec_topn_two_pass(
             }
         }
 
-        pgrx::log!(
+        pgrx::debug1!(
             "pg_deltax topn: limit={} ascending={} sort_col={} segments={}",
             effective_limit,
             state.topn_ascending,
@@ -2149,7 +2149,7 @@ unsafe fn exec_topn_two_pass(
         // It will be cleaned up when segment_mcxt is reset/deleted.
         pg_sys::MemoryContextSetParent(phase1_persist_mcxt, state.segment_mcxt);
 
-        pgrx::log!(
+        pgrx::debug1!(
             "pg_deltax topn: candidates={} top_n={} phase2_segments={}",
             state.timing.topn_candidates,
             state.topn_buffer.len(),
@@ -2460,7 +2460,7 @@ unsafe fn exec_topn_text(
             let num_plan_quals = (*plan_qual).length as usize;
             let num_batch_quals = state.batch_quals.len();
             if num_plan_quals > num_batch_quals {
-                pgrx::log!(
+                pgrx::debug1!(
                     "pg_deltax topn_text: disabled (plan_quals={} > batch_quals={})",
                     num_plan_quals,
                     num_batch_quals,
@@ -2475,7 +2475,7 @@ unsafe fn exec_topn_text(
             }
         }
 
-        pgrx::log!(
+        pgrx::debug1!(
             "pg_deltax topn_text: limit={} ascending={} sort_col={} segments={}",
             effective_limit,
             state.topn_ascending,
@@ -2851,7 +2851,7 @@ unsafe fn exec_topn_text(
             state.topn_buffer = result_rows.into_iter().map(|r| r.datums).collect();
             state.topn_cursor = 0;
 
-            pgrx::log!(
+            pgrx::debug1!(
                 "pg_deltax topn_text: parallel candidates={} top_n={} phase2_segments={} workers={}",
                 state.timing.topn_candidates,
                 state.topn_buffer.len(),
@@ -3358,7 +3358,7 @@ unsafe fn exec_topn_text_sequential(
 
         pg_sys::MemoryContextSetParent(phase1_persist_mcxt, state.segment_mcxt);
 
-        pgrx::log!(
+        pgrx::debug1!(
             "pg_deltax topn_text: candidates={} top_n={} phase2_segments={}",
             state.timing.topn_candidates,
             state.topn_buffer.len(),
@@ -3934,7 +3934,7 @@ pub(super) unsafe extern "C-unwind" fn end_custom_scan(node: *mut pg_sys::Custom
             let t = &state.timing;
             let total_us =
                 t.metadata_us + t.heap_scan_us + t.decompress_us + t.batch_eval_us + t.emit_us;
-            pgrx::log!(
+            pgrx::debug1!(
                 "pg_deltax timing: total={:.1}ms meta={:.1} heap={:.1} decomp={:.1} batch={:.1} emit={:.1}",
                 total_us as f64 / 1000.0,
                 t.metadata_us as f64 / 1000.0,
@@ -3943,7 +3943,7 @@ pub(super) unsafe extern "C-unwind" fn end_custom_scan(node: *mut pg_sys::Custom
                 t.batch_eval_us as f64 / 1000.0,
                 t.emit_us as f64 / 1000.0,
             );
-            pgrx::log!(
+            pgrx::debug1!(
                 "pg_deltax decomp: p1={:.1}ms p2={:.1}ms(text={:.1}/{} nontext={:.1}/{}) \
                  segs={}/{} mmskip={} p2skip={} rows={}/{}/{} topn={}/{}",
                 t.phase1_us as f64 / 1000.0,

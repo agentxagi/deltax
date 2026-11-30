@@ -32,6 +32,10 @@ thread_local! {
     /// When true, the ExecutorStart hook skips the DML-on-compressed check.
     /// Used by internal operations like deltax_decompress_partition.
     static DML_BYPASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// Whether the planner-cache relcache callback has been registered in this
+    /// backend (one-shot, like `METADATA_CB_REGISTERED` in `segments.rs`).
+    static HOOK_CB_REGISTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub fn invalidate_compressed_cache() {
@@ -40,6 +44,74 @@ pub fn invalidate_compressed_cache() {
     META_COLS_CACHE.with(|cache| cache.borrow_mut().clear());
     cost::invalidate_caches();
     super::exec::segments::invalidate_colstats_cache();
+}
+
+/// Relcache-invalidation callback: drop `META_COLS_CACHE` and
+/// `COMPRESSED_CACHE` on any relcache invalidation, so a `segment_by` change
+/// made by another session (which broadcasts an invalidation for the parent
+/// table) is seen here before the next planner gate reads the cached columns
+/// (FB-0286). `COMPRESSED_CACHE` goes with it because recompressing a
+/// partition gives it a new companion table OID. Both are cleared with short
+/// borrows only (no catalog access while one is held), so this is safe to run
+/// from inside an invalidation. Mirrors `segments::metadata_relcache_callback`.
+#[pg_guard]
+unsafe extern "C-unwind" fn hook_caches_relcache_callback(
+    _arg: pg_sys::Datum,
+    _relid: pg_sys::Oid,
+) {
+    COMPRESSED_CACHE.with(|cache| cache.borrow_mut().clear());
+    META_COLS_CACHE.with(|cache| cache.borrow_mut().clear());
+}
+
+fn ensure_hook_callback_registered() {
+    HOOK_CB_REGISTERED.with(|c| {
+        if !c.get() {
+            unsafe {
+                pg_sys::CacheRegisterRelcacheCallback(
+                    Some(hook_caches_relcache_callback),
+                    pg_sys::Datum::from(0u32),
+                );
+            }
+            c.set(true);
+        }
+    });
+}
+
+/// True when the session `TimeZone` is a zero-offset zone all year. Group keys
+/// over `timestamptz` that depend on the zone (`date_trunc('day' | 'hour', ..)`,
+/// `extract(hour | minute | dow FROM ..)`) are computed in UTC by the executor
+/// (`div_euclid` on the epoch microseconds), so DeltaXAgg only takes them then.
+unsafe fn session_timezone_is_utc() -> bool {
+    unsafe {
+        let tz = pg_sys::GetConfigOption(c"TimeZone".as_ptr(), true, false);
+        if tz.is_null() {
+            return false;
+        }
+        let name = std::ffi::CStr::from_ptr(tz)
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        matches!(
+            name.as_str(),
+            "utc"
+                | "etc/utc"
+                | "etc/uct"
+                | "uct"
+                | "etc/universal"
+                | "universal"
+                | "etc/zulu"
+                | "zulu"
+                | "etc/gmt"
+                | "gmt"
+                | "etc/gmt0"
+                | "gmt0"
+                | "etc/gmt+0"
+                | "etc/gmt-0"
+                | "gmt+0"
+                | "gmt-0"
+                | "etc/greenwich"
+                | "greenwich"
+        )
+    }
 }
 
 /// Look up the companion OID for a partition's heap OID, using
@@ -52,6 +124,10 @@ unsafe fn cached_companion_for_rel(rel_oid: pg_sys::Oid) -> pg_sys::Oid {
     {
         return oid;
     }
+    // A connection that only ever touched uncompressed partitions caches
+    // `InvalidOid` here; without the callback registered before the entry is
+    // stored, nothing drops it when another session compresses the partition.
+    ensure_hook_callback_registered();
     let oid = unsafe { check_compressed_partition(rel_oid) };
     COMPRESSED_CACHE.with(|c| c.borrow_mut().insert(rel_oid, oid));
     oid
@@ -61,6 +137,10 @@ unsafe fn cached_companion_for_rel(rel_oid: pg_sys::Oid) -> pg_sys::Oid {
 /// for a parent relation OID, cached thread-locally. Returns `None` if
 /// the relation isn't registered in `deltax.deltax_deltatable`.
 unsafe fn get_meta_cols(parent_oid: pg_sys::Oid) -> Option<(String, Vec<String>)> {
+    // FB-0286: ensure this backend's relcache callback is registered before
+    // populating META_COLS_CACHE so cross-backend metadata changes (e.g.
+    // segment_by / schema alters) invalidate the cache cleanly.
+    ensure_hook_callback_registered();
     if let Some(v) = META_COLS_CACHE.with(|cache| cache.borrow().get(&parent_oid).cloned()) {
         if v.0.is_empty() {
             return None;
@@ -2034,6 +2114,12 @@ pub unsafe extern "C-unwind" fn deltax_create_upper_paths(
             }
         };
 
+        // GROUPING SETS, ROLLUP and CUBE add the subtotal rows and a grouping
+        // key the scan does not know: only the plain GROUP BY rows came back.
+        if !(*parse).groupingSets.is_null() {
+            return;
+        }
+
         // Check for HAVING clause
         let has_having = !(*parse).havingQual.is_null();
 
@@ -2047,6 +2133,33 @@ pub unsafe extern "C-unwind" fn deltax_create_upper_paths(
         }
 
         let nentries = (*tlist).length;
+
+        // An aggregate inside an expression (`count(*) * 2`, `sum(x) + 1`,
+        // `COALESCE(sum(x), 0)`, `CASE WHEN count(*) > 0 ...`, `round(avg(x), 2)`,
+        // a cast over the aggregate) is not something DeltaXAgg can output:
+        // `add_agg_path` maps an OpExpr target entry to a GROUP BY expression
+        // and, when none matches, falls back to group column 0 -- so the scan
+        // emitted the first group key's Datum (a text pointer) where the
+        // expression's integer belonged, and `ORDER BY sum(x) + 1` sorted by
+        // those pointers. Hand every such query back to PostgreSQL, which
+        // computes the expression over the aggregate. Only an aggregate at the
+        // root of the target entry stays on DeltaXAgg. Resjunk entries (ORDER
+        // BY keys) count too. HAVING needs no guard: the HAVING parser below
+        // already bails unless every qual is `Aggref <cmp> Const`.
+        for i in 0..nentries {
+            let te = pg_sys::list_nth(tlist, i) as *const pg_sys::TargetEntry;
+            if te.is_null() {
+                continue;
+            }
+            let expr = (*te).expr as *mut pg_sys::Node;
+            if expr.is_null() || (*expr).type_ == pg_sys::NodeTag::T_Aggref {
+                continue;
+            }
+            if pg_sys::contain_agg_clause(expr) {
+                return;
+            }
+        }
+
         let mut aggrefs: Vec<*const pg_sys::Aggref> = Vec::new();
         let mut non_agg_vars: Vec<*const pg_sys::Var> = Vec::new();
         let mut non_agg_func_exprs: Vec<(i32, *const pg_sys::FuncExpr)> = Vec::new(); // (tlist_index, FuncExpr)
@@ -2090,8 +2203,17 @@ pub unsafe extern "C-unwind" fn deltax_create_upper_paths(
                 // CASE WHEN in target list — must match a GROUP BY expression
                 non_agg_case_exprs.push((i, expr as *const pg_sys::CaseExpr));
             } else if (*expr).type_ == pg_sys::NodeTag::T_Const && has_group_by {
-                // Constant in target list (e.g. SELECT 1, ...) — pass through as-is
-                const_exprs.push((i, expr as *const pg_sys::Const));
+                // Constant in target list (e.g. SELECT 1, ...) — pass through as-is.
+                // `add_agg_path` writes the datum into the plan as an integer: the
+                // value itself for a by-value type, but for a by-reference one
+                // (`'lit'::text`) only the address of the planner's copy, which a
+                // cached plan reads after that memory is gone. Hand those to
+                // PostgreSQL; a NULL constant has no datum to lose.
+                let konst = expr as *const pg_sys::Const;
+                if !(*konst).constisnull && !(*konst).constbyval {
+                    return;
+                }
+                const_exprs.push((i, konst));
             } else {
                 return; // Non-aggregate, non-Var, non-FuncExpr expression — bail
             }
@@ -2099,6 +2221,63 @@ pub unsafe extern "C-unwind" fn deltax_create_upper_paths(
 
         if aggrefs.is_empty() {
             return;
+        }
+
+        // Resjunk target entries are ORDER BY keys the SELECT list does not
+        // have, plus GROUP BY keys the SELECT list does not have. The
+        // classifier above skips them, but PostgreSQL still expects the scan
+        // to produce what they name, and `add_agg_path` maps a non-aggregate
+        // one to group column 0:
+        //
+        // - FB-0297 (part B): an aggregate (`ORDER BY count(*)` over
+        //   `SELECT sum(x)`). The output map names an aggregate the plan never
+        //   computed and the executor fails with "index out of bounds". Only a
+        //   resjunk Aggref that no SELECT-list aggregate equals gets here.
+        // - An expression without an aggregate that is not a GROUP BY key
+        //   (`ORDER BY length(g)`, `-x`, `x % 7`): the scan emitted group
+        //   column 0 where the key's value belonged and the rows came back in
+        //   the wrong order.
+        //
+        // Hand both to PostgreSQL. A resjunk GROUP BY key stays: its
+        // `ressortgroupref` is in the groupClause. `ORDER BY count(*)` with
+        // `count(*)` in the SELECT list reuses the SELECT entry, is not
+        // resjunk and keeps its DeltaXAgg / Top-N path.
+        for i in 0..nentries {
+            let te = pg_sys::list_nth(tlist, i) as *const pg_sys::TargetEntry;
+            if te.is_null() || !(*te).resjunk {
+                continue;
+            }
+            let expr = (*te).expr as *const pg_sys::Node;
+            if expr.is_null() {
+                continue;
+            }
+            if (*expr).type_ == pg_sys::NodeTag::T_Aggref {
+                let in_select_list = aggrefs.iter().any(|&ar| {
+                    pg_sys::equal(
+                        ar as *const _ as *const core::ffi::c_void,
+                        expr as *const core::ffi::c_void,
+                    )
+                });
+                if !in_select_list {
+                    return;
+                }
+                continue;
+            }
+            let sort_group_ref = (*te).ressortgroupref;
+            let mut is_group_key = false;
+            if sort_group_ref != 0 && has_group_by {
+                let group_clause = (*parse).groupClause;
+                for gi in 0..(*group_clause).length {
+                    let sgc = pg_sys::list_nth(group_clause, gi) as *const pg_sys::SortGroupClause;
+                    if !sgc.is_null() && (*sgc).tleSortGroupRef == sort_group_ref {
+                        is_group_key = true;
+                        break;
+                    }
+                }
+            }
+            if !is_group_key {
+                return;
+            }
         }
 
         // Extract companion OIDs from the cheapest input path
@@ -2402,6 +2581,11 @@ pub unsafe extern "C-unwind" fn deltax_create_upper_paths(
 
             match func_name {
                 "sum" => {
+                    // FB-0298: SUM(DISTINCT x) cannot be aggregated from segment
+                    // sums without tracking per-value uniqueness; bail out to PG heap.
+                    if is_distinct {
+                        return;
+                    }
                     classified_aggs.push(path::AggSpec {
                         agg_type: AggType::Sum,
                         col_idx,
@@ -2418,6 +2602,10 @@ pub unsafe extern "C-unwind" fn deltax_create_upper_paths(
                     }
                 }
                 "avg" => {
+                    // FB-0298: AVG(DISTINCT x) likewise cannot use segment averages; bail out.
+                    if is_distinct {
+                        return;
+                    }
                     classified_aggs.push(path::AggSpec {
                         agg_type: AggType::Avg,
                         col_idx,
@@ -3152,6 +3340,16 @@ pub unsafe extern "C-unwind" fn deltax_create_upper_paths(
                             _ => return, // week/month/quarter/year need calendar math
                         };
 
+                        // The executor truncates the UTC epoch microseconds:
+                        // for a timestamptz that is the session's day or hour
+                        // only when the zone has a zero offset.
+                        if type_oid == pg_sys::TIMESTAMPTZOID
+                            && unit_usecs >= 3_600_000_000
+                            && !session_timezone_is_utc()
+                        {
+                            return;
+                        }
+
                         let func_oid = u32::from((*funcexpr).funcid);
 
                         group_specs.push(super::exec::GroupByColSpec {
@@ -3191,6 +3389,7 @@ pub unsafe extern "C-unwind" fn deltax_create_upper_paths(
                         let mut col_idx_opt: Option<i32> = None;
                         let mut divisor: i64 = 0;
                         let mut record_relid: pg_sys::Oid = pg_sys::InvalidOid;
+                        let mut var_is_timestamptz = false;
 
                         if (*arg1).type_ == pg_sys::NodeTag::T_Var {
                             let var_node = arg1 as *const pg_sys::Var;
@@ -3214,6 +3413,7 @@ pub unsafe extern "C-unwind" fn deltax_create_upper_paths(
                                     {
                                         col_idx_opt = Some((*var_node).varattno as i32 - 1);
                                         record_relid = relid;
+                                        var_is_timestamptz = type_oid == pg_sys::TIMESTAMPTZOID;
                                     }
                                 }
                             }
@@ -3412,6 +3612,22 @@ pub unsafe extern "C-unwind" fn deltax_create_upper_paths(
                             return;
                         }
 
+                        // extract(hour | minute | dow FROM timestamptz) reads
+                        // the session's zone (half-hour zones move the minute
+                        // too); the executor works on the UTC epoch. The
+                        // `to_timestamp(...)` shape is a timestamptz as well.
+                        let input_is_timestamptz =
+                            var_is_timestamptz || (*arg1).type_ == pg_sys::NodeTag::T_FuncExpr;
+                        if input_is_timestamptz
+                            && matches!(
+                                unit.as_str(),
+                                "minute" | "minutes" | "hour" | "hours" | "dow"
+                            )
+                            && !session_timezone_is_utc()
+                        {
+                            return;
+                        }
+
                         let func_oid = u32::from((*funcexpr).funcid);
 
                         group_specs.push(super::exec::GroupByColSpec {
@@ -3529,6 +3745,30 @@ pub unsafe extern "C-unwind" fn deltax_create_upper_paths(
                     }
                 } else {
                     return; // Unsupported GROUP BY expression type
+                }
+            }
+
+            // Two GROUP BY keys that apply the same function to the same column
+            // (`date_trunc('day', ts), date_trunc('hour', ts)`) are matched to
+            // the target list by function and column alone, so both came out
+            // with the first key's value. Hand them to PostgreSQL.
+            for (gi, a) in group_specs.iter().enumerate() {
+                let a_func = match &a.expr {
+                    GroupByExpr::DateTrunc { func_oid, .. }
+                    | GroupByExpr::Extract { func_oid, .. }
+                    | GroupByExpr::RegexpReplace { func_oid, .. } => *func_oid,
+                    _ => continue,
+                };
+                for b in &group_specs[gi + 1..] {
+                    let b_func = match &b.expr {
+                        GroupByExpr::DateTrunc { func_oid, .. }
+                        | GroupByExpr::Extract { func_oid, .. }
+                        | GroupByExpr::RegexpReplace { func_oid, .. } => *func_oid,
+                        _ => continue,
+                    };
+                    if a_func == b_func && a.col_idx == b.col_idx {
+                        return;
+                    }
                 }
             }
 
@@ -3841,42 +4081,16 @@ pub unsafe extern "C-unwind" fn deltax_create_upper_paths(
                         break;
                     }
                 }
-                // If not found by pointer, match by aggfnoid + aggstar
+                // FB-0297 / FB-0293: compare the FULL Aggref node via pg_sys::equal()
+                // so aggdistinct, aggfilter, args and aggorder all match exactly.
                 if agg_idx.is_none() {
                     for (i, &ar) in aggrefs.iter().enumerate() {
-                        if (*ar).aggfnoid == (*aggref_node).aggfnoid
-                            && (*ar).aggstar == (*aggref_node).aggstar
-                        {
-                            // For non-star, also match args
-                            if (*ar).aggstar {
-                                agg_idx = Some(i);
-                                break;
-                            }
-                            // Match by column: compare first arg's Var
-                            let ar_args = (*ar).args;
-                            let h_args = (*aggref_node).args;
-                            if !ar_args.is_null()
-                                && !h_args.is_null()
-                                && (*ar_args).length == 1
-                                && (*h_args).length == 1
-                            {
-                                let ar_te =
-                                    pg_sys::list_nth(ar_args, 0) as *const pg_sys::TargetEntry;
-                                let h_te =
-                                    pg_sys::list_nth(h_args, 0) as *const pg_sys::TargetEntry;
-                                let ar_expr = (*ar_te).expr as *const pg_sys::Node;
-                                let h_expr = (*h_te).expr as *const pg_sys::Node;
-                                if (*ar_expr).type_ == pg_sys::NodeTag::T_Var
-                                    && (*h_expr).type_ == pg_sys::NodeTag::T_Var
-                                {
-                                    let ar_var = ar_expr as *const pg_sys::Var;
-                                    let h_var = h_expr as *const pg_sys::Var;
-                                    if (*ar_var).varattno == (*h_var).varattno {
-                                        agg_idx = Some(i);
-                                        break;
-                                    }
-                                }
-                            }
+                        if pg_sys::equal(
+                            ar as *const _ as *const core::ffi::c_void,
+                            aggref_node as *const _ as *const core::ffi::c_void,
+                        ) {
+                            agg_idx = Some(i);
+                            break;
                         }
                     }
                 }
@@ -4207,12 +4421,15 @@ pub unsafe extern "C-unwind" fn deltax_create_upper_paths(
                                         break;
                                     }
                                 }
-                                // Fallback: match by aggfnoid + aggstar
+                                // Fallback: the same aggregate by value (function,
+                                // arguments, FILTER, DISTINCT). Matching on function
+                                // and `count(*)` alone took `sum(a)` for `sum(b)`.
                                 if sort_agg_idx.is_none() {
                                     for (i, &ar) in aggrefs.iter().enumerate() {
-                                        if (*ar).aggfnoid == (*sort_aggref).aggfnoid
-                                            && (*ar).aggstar == (*sort_aggref).aggstar
-                                        {
+                                        if pg_sys::equal(
+                                            ar as *const _ as *const core::ffi::c_void,
+                                            sort_aggref as *const _ as *const core::ffi::c_void,
+                                        ) {
                                             sort_agg_idx = Some(i);
                                             break;
                                         }
