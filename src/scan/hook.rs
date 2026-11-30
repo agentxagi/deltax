@@ -2086,6 +2086,33 @@ pub unsafe extern "C-unwind" fn deltax_create_upper_paths(
         }
 
         let nentries = (*tlist).length;
+
+        // An aggregate inside an expression (`count(*) * 2`, `sum(x) + 1`,
+        // `COALESCE(sum(x), 0)`, `CASE WHEN count(*) > 0 ...`, `round(avg(x), 2)`,
+        // a cast over the aggregate) is not something DeltaXAgg can output:
+        // `add_agg_path` maps an OpExpr target entry to a GROUP BY expression
+        // and, when none matches, falls back to group column 0 -- so the scan
+        // emitted the first group key's Datum (a text pointer) where the
+        // expression's integer belonged, and `ORDER BY sum(x) + 1` sorted by
+        // those pointers. Hand every such query back to PostgreSQL, which
+        // computes the expression over the aggregate. Only an aggregate at the
+        // root of the target entry stays on DeltaXAgg. Resjunk entries (ORDER
+        // BY keys) count too. HAVING needs no guard: the HAVING parser below
+        // already bails unless every qual is `Aggref <cmp> Const`.
+        for i in 0..nentries {
+            let te = pg_sys::list_nth(tlist, i) as *const pg_sys::TargetEntry;
+            if te.is_null() {
+                continue;
+            }
+            let expr = (*te).expr as *mut pg_sys::Node;
+            if expr.is_null() || (*expr).type_ == pg_sys::NodeTag::T_Aggref {
+                continue;
+            }
+            if pg_sys::contain_agg_clause(expr) {
+                return;
+            }
+        }
+
         let mut aggrefs: Vec<*const pg_sys::Aggref> = Vec::new();
         let mut non_agg_vars: Vec<*const pg_sys::Var> = Vec::new();
         let mut non_agg_func_exprs: Vec<(i32, *const pg_sys::FuncExpr)> = Vec::new(); // (tlist_index, FuncExpr)
