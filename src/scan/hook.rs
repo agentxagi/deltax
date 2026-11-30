@@ -77,6 +77,43 @@ fn ensure_hook_callback_registered() {
     });
 }
 
+/// True when the session `TimeZone` is a zero-offset zone all year. Group keys
+/// over `timestamptz` that depend on the zone (`date_trunc('day' | 'hour', ..)`,
+/// `extract(hour | minute | dow FROM ..)`) are computed in UTC by the executor
+/// (`div_euclid` on the epoch microseconds), so DeltaXAgg only takes them then.
+unsafe fn session_timezone_is_utc() -> bool {
+    unsafe {
+        let tz = pg_sys::GetConfigOption(c"TimeZone".as_ptr(), true, false);
+        if tz.is_null() {
+            return false;
+        }
+        let name = std::ffi::CStr::from_ptr(tz)
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        matches!(
+            name.as_str(),
+            "utc"
+                | "etc/utc"
+                | "etc/uct"
+                | "uct"
+                | "etc/universal"
+                | "universal"
+                | "etc/zulu"
+                | "zulu"
+                | "etc/gmt"
+                | "gmt"
+                | "etc/gmt0"
+                | "gmt0"
+                | "etc/gmt+0"
+                | "etc/gmt-0"
+                | "gmt+0"
+                | "gmt-0"
+                | "etc/greenwich"
+                | "greenwich"
+        )
+    }
+}
+
 /// Look up the companion OID for a partition's heap OID, using
 /// `COMPRESSED_CACHE` to amortise the catalog probe across the planner's
 /// repeated calls on the same query.
@@ -2077,6 +2114,12 @@ pub unsafe extern "C-unwind" fn deltax_create_upper_paths(
             }
         };
 
+        // GROUPING SETS, ROLLUP and CUBE add the subtotal rows and a grouping
+        // key the scan does not know: only the plain GROUP BY rows came back.
+        if !(*parse).groupingSets.is_null() {
+            return;
+        }
+
         // Check for HAVING clause
         let has_having = !(*parse).havingQual.is_null();
 
@@ -2171,32 +2214,60 @@ pub unsafe extern "C-unwind" fn deltax_create_upper_paths(
             return;
         }
 
-        // FB-0297 (part B): an ORDER BY aggregate that is not in the SELECT
-        // list (`ORDER BY count(*)` over `SELECT sum(x)`) is a resjunk target
-        // entry. The classifier above skips resjunk entries, but PostgreSQL
-        // still expects the scan to produce that aggregate (it is in the
-        // grouping target), so the output map names an aggregate the plan
-        // never computed and the executor fails with "index out of bounds".
-        // Hand such queries back to PostgreSQL. Only a resjunk Aggref that no
-        // SELECT-list aggregate equals gets here; `ORDER BY sum(x) + 1` over
-        // `SELECT sum(x)` keeps its DeltaXAgg path.
+        // Resjunk target entries are ORDER BY keys the SELECT list does not
+        // have, plus GROUP BY keys the SELECT list does not have. The
+        // classifier above skips them, but PostgreSQL still expects the scan
+        // to produce what they name, and `add_agg_path` maps a non-aggregate
+        // one to group column 0:
+        //
+        // - FB-0297 (part B): an aggregate (`ORDER BY count(*)` over
+        //   `SELECT sum(x)`). The output map names an aggregate the plan never
+        //   computed and the executor fails with "index out of bounds". Only a
+        //   resjunk Aggref that no SELECT-list aggregate equals gets here.
+        // - An expression without an aggregate that is not a GROUP BY key
+        //   (`ORDER BY length(g)`, `-x`, `x % 7`): the scan emitted group
+        //   column 0 where the key's value belonged and the rows came back in
+        //   the wrong order.
+        //
+        // Hand both to PostgreSQL. A resjunk GROUP BY key stays: its
+        // `ressortgroupref` is in the groupClause. `ORDER BY count(*)` with
+        // `count(*)` in the SELECT list reuses the SELECT entry, is not
+        // resjunk and keeps its DeltaXAgg / Top-N path.
         for i in 0..nentries {
             let te = pg_sys::list_nth(tlist, i) as *const pg_sys::TargetEntry;
             if te.is_null() || !(*te).resjunk {
                 continue;
             }
-            let mut junk_aggrefs: Vec<*const pg_sys::Aggref> = Vec::new();
-            collect_aggrefs_in_expr((*te).expr as *const pg_sys::Node, &mut junk_aggrefs);
-            for junk in junk_aggrefs {
+            let expr = (*te).expr as *const pg_sys::Node;
+            if expr.is_null() {
+                continue;
+            }
+            if (*expr).type_ == pg_sys::NodeTag::T_Aggref {
                 let in_select_list = aggrefs.iter().any(|&ar| {
                     pg_sys::equal(
                         ar as *const _ as *const core::ffi::c_void,
-                        junk as *const _ as *const core::ffi::c_void,
+                        expr as *const core::ffi::c_void,
                     )
                 });
                 if !in_select_list {
                     return;
                 }
+                continue;
+            }
+            let sort_group_ref = (*te).ressortgroupref;
+            let mut is_group_key = false;
+            if sort_group_ref != 0 && has_group_by {
+                let group_clause = (*parse).groupClause;
+                for gi in 0..(*group_clause).length {
+                    let sgc = pg_sys::list_nth(group_clause, gi) as *const pg_sys::SortGroupClause;
+                    if !sgc.is_null() && (*sgc).tleSortGroupRef == sort_group_ref {
+                        is_group_key = true;
+                        break;
+                    }
+                }
+            }
+            if !is_group_key {
+                return;
             }
         }
 
@@ -3260,6 +3331,16 @@ pub unsafe extern "C-unwind" fn deltax_create_upper_paths(
                             _ => return, // week/month/quarter/year need calendar math
                         };
 
+                        // The executor truncates the UTC epoch microseconds:
+                        // for a timestamptz that is the session's day or hour
+                        // only when the zone has a zero offset.
+                        if type_oid == pg_sys::TIMESTAMPTZOID
+                            && unit_usecs >= 3_600_000_000
+                            && !session_timezone_is_utc()
+                        {
+                            return;
+                        }
+
                         let func_oid = u32::from((*funcexpr).funcid);
 
                         group_specs.push(super::exec::GroupByColSpec {
@@ -3299,6 +3380,7 @@ pub unsafe extern "C-unwind" fn deltax_create_upper_paths(
                         let mut col_idx_opt: Option<i32> = None;
                         let mut divisor: i64 = 0;
                         let mut record_relid: pg_sys::Oid = pg_sys::InvalidOid;
+                        let mut var_is_timestamptz = false;
 
                         if (*arg1).type_ == pg_sys::NodeTag::T_Var {
                             let var_node = arg1 as *const pg_sys::Var;
@@ -3322,6 +3404,7 @@ pub unsafe extern "C-unwind" fn deltax_create_upper_paths(
                                     {
                                         col_idx_opt = Some((*var_node).varattno as i32 - 1);
                                         record_relid = relid;
+                                        var_is_timestamptz = type_oid == pg_sys::TIMESTAMPTZOID;
                                     }
                                 }
                             }
@@ -3520,6 +3603,22 @@ pub unsafe extern "C-unwind" fn deltax_create_upper_paths(
                             return;
                         }
 
+                        // extract(hour | minute | dow FROM timestamptz) reads
+                        // the session's zone (half-hour zones move the minute
+                        // too); the executor works on the UTC epoch. The
+                        // `to_timestamp(...)` shape is a timestamptz as well.
+                        let input_is_timestamptz =
+                            var_is_timestamptz || (*arg1).type_ == pg_sys::NodeTag::T_FuncExpr;
+                        if input_is_timestamptz
+                            && matches!(
+                                unit.as_str(),
+                                "minute" | "minutes" | "hour" | "hours" | "dow"
+                            )
+                            && !session_timezone_is_utc()
+                        {
+                            return;
+                        }
+
                         let func_oid = u32::from((*funcexpr).funcid);
 
                         group_specs.push(super::exec::GroupByColSpec {
@@ -3637,6 +3736,30 @@ pub unsafe extern "C-unwind" fn deltax_create_upper_paths(
                     }
                 } else {
                     return; // Unsupported GROUP BY expression type
+                }
+            }
+
+            // Two GROUP BY keys that apply the same function to the same column
+            // (`date_trunc('day', ts), date_trunc('hour', ts)`) are matched to
+            // the target list by function and column alone, so both came out
+            // with the first key's value. Hand them to PostgreSQL.
+            for (gi, a) in group_specs.iter().enumerate() {
+                let a_func = match &a.expr {
+                    GroupByExpr::DateTrunc { func_oid, .. }
+                    | GroupByExpr::Extract { func_oid, .. }
+                    | GroupByExpr::RegexpReplace { func_oid, .. } => *func_oid,
+                    _ => continue,
+                };
+                for b in &group_specs[gi + 1..] {
+                    let b_func = match &b.expr {
+                        GroupByExpr::DateTrunc { func_oid, .. }
+                        | GroupByExpr::Extract { func_oid, .. }
+                        | GroupByExpr::RegexpReplace { func_oid, .. } => *func_oid,
+                        _ => continue,
+                    };
+                    if a_func == b_func && a.col_idx == b.col_idx {
+                        return;
+                    }
                 }
             }
 
