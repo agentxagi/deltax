@@ -2203,8 +2203,17 @@ pub unsafe extern "C-unwind" fn deltax_create_upper_paths(
                 // CASE WHEN in target list — must match a GROUP BY expression
                 non_agg_case_exprs.push((i, expr as *const pg_sys::CaseExpr));
             } else if (*expr).type_ == pg_sys::NodeTag::T_Const && has_group_by {
-                // Constant in target list (e.g. SELECT 1, ...) — pass through as-is
-                const_exprs.push((i, expr as *const pg_sys::Const));
+                // Constant in target list (e.g. SELECT 1, ...) — pass through as-is.
+                // `add_agg_path` writes the datum into the plan as an integer: the
+                // value itself for a by-value type, but for a by-reference one
+                // (`'lit'::text`) only the address of the planner's copy, which a
+                // cached plan reads after that memory is gone. Hand those to
+                // PostgreSQL; a NULL constant has no datum to lose.
+                let konst = expr as *const pg_sys::Const;
+                if !(*konst).constisnull && !(*konst).constbyval {
+                    return;
+                }
+                const_exprs.push((i, konst));
             } else {
                 return; // Non-aggregate, non-Var, non-FuncExpr expression — bail
             }

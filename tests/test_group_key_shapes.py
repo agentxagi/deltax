@@ -309,3 +309,36 @@ def test_one_key_per_function_and_column_stays_on_deltaxagg(db):
         "GROUP BY 1, 2 ORDER BY 1, 2",
     ]:
         _on_deltaxagg(db, sql)
+
+
+# --- 5. a by-reference constant in the SELECT list ---------------------------
+
+
+def test_text_constant_in_select_list_is_planned_by_postgresql(db):
+    # `add_agg_path` wrote the constant's datum into the plan as an integer:
+    # for text that is the address of the planner's copy, which a cached plan
+    # reads after the memory is gone. The query goes to PostgreSQL.
+    _seed(db)
+    sql = "SELECT 'lit'::text, grp, count(*) FROM {t} GROUP BY grp ORDER BY grp"
+    got, want = _both(db, sql)
+    assert got == want
+    assert "DeltaXAgg" not in _plan(db, sql)
+
+    # Server-side prepared statement, generic plan, run again and again.
+    db.execute("SET plan_cache_mode = force_generic_plan")
+    for _ in range(8):
+        assert db.execute(sql.format(t="gk_t"), prepare=True).fetchall() == want
+
+
+def test_by_value_and_null_constants_in_select_list_stay_on_deltaxagg(db):
+    _seed(db)
+    for sql in [
+        "SELECT 1, grp, count(*) FROM {t} GROUP BY grp ORDER BY grp",
+        "SELECT true, grp, count(*) FROM {t} GROUP BY grp ORDER BY grp",
+        "SELECT 2.5::float8, grp, count(*) FROM {t} GROUP BY grp ORDER BY grp",
+    ]:
+        _on_deltaxagg(db, sql)
+    got, want = _both(
+        db, "SELECT NULL::text, grp, count(*) FROM {t} GROUP BY grp ORDER BY grp"
+    )
+    assert got == want
