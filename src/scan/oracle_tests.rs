@@ -701,4 +701,65 @@ mod tests {
             "expected DeltaXCount, got:\n{plan}"
         );
     }
+
+    /// `sql` with `{t}` read from the compressed table equals `sql` read from
+    /// its heap copy, row by row.
+    fn assert_same_rows(sql: &str) {
+        let rows = |t: &str| {
+            let q = sql.replace("{t}", t);
+            one_text(&format!(
+                "SELECT coalesce(string_agg(r::text, ';' ORDER BY r::text), '') FROM ({q}) r"
+            ))
+        };
+        assert_eq!(rows("fb0256_events"), rows("fb0256_ref"), "{sql}");
+    }
+
+    /// FB-0433: an aggregate that PostgreSQL evaluates itself, over the rows
+    /// the DeltaX scan returns, aborted the backend of a PostgreSQL 18 built
+    /// with assertions (`Assert(isnull == NULL)`, EEOP_DONE_NO_RETURN in
+    /// execExprInterp.c): the scan's `exec_project` re-implements ExecProject,
+    /// which in PostgreSQL 18 evaluates the projection with `isnull` = NULL
+    /// (ExecEvalExprNoReturnSwitchContext), and it passed a pointer.
+    /// DeltaXAgg gives up on every shape below, so PostgreSQL runs the aggregate.
+    #[pg_test]
+    fn postgres_aggregates_over_the_row_scan_match_the_oracle() {
+        setup();
+
+        for sql in [
+            "SELECT stddev(kind) FROM {t}",
+            "SELECT tenant_id, stddev(kind) FROM {t} GROUP BY tenant_id",
+            "SELECT string_agg(operation, ',' ORDER BY id) FROM {t} WHERE tenant_id = 'small-1'",
+            "SELECT tenant_id, string_agg(DISTINCT channel, ',' ORDER BY channel) FROM {t} GROUP BY tenant_id",
+            "SELECT sum(kind) FILTER (WHERE kind > 1) FROM {t}",
+            "SELECT channel, sum(kind) FILTER (WHERE kind > 1), count(*) FILTER (WHERE kind = 0) FROM {t} GROUP BY channel",
+            "SELECT array_agg(kind ORDER BY id) FROM {t} WHERE id < 1010",
+            "SELECT bool_and(kind >= 0), bool_or(kind > 3) FROM {t}",
+        ] {
+            assert_same_rows(sql);
+        }
+
+        let plan = explain("SELECT stddev(kind) FROM fb0256_events");
+        assert!(
+            plan.contains("DeltaX") && !plan.contains("DeltaXAgg"),
+            "fixture: PostgreSQL must run this aggregate over a DeltaX scan, got:\n{plan}"
+        );
+    }
+
+    /// `sum(DISTINCT)` and `HAVING` with `count(DISTINCT)`: the shapes #11 left
+    /// out of its pgrx tests because of the abort above. With the new group-key
+    /// guards DeltaXAgg gives up and PostgreSQL evaluates them.
+    #[pg_test]
+    fn distinct_and_having_over_the_row_scan_match_the_oracle() {
+        setup();
+
+        for sql in [
+            "SELECT sum(DISTINCT kind) FROM {t}",
+            "SELECT tenant_id, sum(DISTINCT kind), avg(DISTINCT kind) FROM {t} GROUP BY tenant_id",
+            "SELECT channel, count(*) FROM {t} GROUP BY channel HAVING count(DISTINCT tenant_id) > 1",
+            "SELECT tenant_id FROM {t} GROUP BY tenant_id HAVING count(DISTINCT operation) > 10",
+            "SELECT tenant_id, sum(kind) FROM {t} GROUP BY tenant_id HAVING sum(DISTINCT kind) >= 10",
+        ] {
+            assert_same_rows(sql);
+        }
+    }
 }

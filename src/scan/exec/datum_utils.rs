@@ -22,11 +22,20 @@ pub(super) unsafe fn exec_project(
 
         pg_sys::ExecClearTuple(slot);
 
-        // ExecEvalExprSwitchContext
+        // ExecEvalExprSwitchContext (PG17) / ExecEvalExprNoReturnSwitchContext (PG18)
         let old_ctx = pg_sys::MemoryContextSwitchTo((*econtext).ecxt_per_tuple_memory);
-        let mut isnull = false;
         if let Some(evalfunc) = state.evalfunc {
-            evalfunc(state, econtext, &mut isnull);
+            // PostgreSQL 18 compiles a projection to end in EEOP_DONE_NO_RETURN,
+            // which asserts that its caller passed no `isnull` (FB-0433), as the
+            // inline ExecProject does: it evaluates with a NULL pointer and no
+            // result. Before 18 the result flag is written and ignored.
+            #[cfg(feature = "pg18")]
+            let _ = evalfunc(state, econtext, std::ptr::null_mut());
+            #[cfg(not(feature = "pg18"))]
+            {
+                let mut isnull = false;
+                evalfunc(state, econtext, &mut isnull);
+            }
         }
         pg_sys::MemoryContextSwitchTo(old_ctx);
 
