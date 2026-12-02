@@ -198,9 +198,23 @@ unsafe fn get_meta_cols(parent_oid: pg_sys::Oid) -> Option<(String, Vec<String>)
     }
 }
 
-/// Set or clear the DML bypass flag for internal operations.
-pub(crate) fn set_dml_bypass(bypass: bool) {
-    DML_BYPASS.with(|flag| flag.set(bypass));
+/// Turns the DML guard off for the writes pg_deltax does itself (decompress,
+/// COPY into a compressed table) and puts the previous setting back on every
+/// exit, an error unwinding through the caller included. A flag left on after a
+/// failed decompress would let the next UPDATE on a compressed partition past
+/// the guard, onto the truncated heap.
+pub(crate) struct DmlBypass(bool);
+
+impl DmlBypass {
+    pub(crate) fn on() -> Self {
+        Self(DML_BYPASS.with(|flag| flag.replace(true)))
+    }
+}
+
+impl Drop for DmlBypass {
+    fn drop(&mut self) {
+        DML_BYPASS.with(|flag| flag.set(self.0));
+    }
 }
 
 /// Get the time column's attribute number for a deltatable parent table.
@@ -654,6 +668,22 @@ pub unsafe extern "C-unwind" fn deltax_set_rel_pathlist(
 
         // Only handle regular tables
         if (*rte).rtekind != pg_sys::RTEKind::RTE_RELATION {
+            return;
+        }
+
+        // The target of UPDATE/DELETE/MERGE (the table and the partitions
+        // under it) is never read through DeltaX. A compressed partition is
+        // refused at ExecutorStart, and the DeltaX scan cannot produce the row
+        // identity a ModifyTable needs (ctid, tableoid: ROWID_VAR in the plan);
+        // a plan built on it trips the planner's own assertion in builds with
+        // asserts and fails in the executor with "attribute 1 ... has wrong
+        // type" in the others (FB-0476). Leave the standard plan: the guard
+        // then gives its refusal. A compressed table that is only read in the
+        // same statement (UPDATE ... FROM, MERGE USING) is not a result
+        // relation and keeps its DeltaX path.
+        if !(*root).all_result_relids.is_null()
+            && pg_sys::bms_is_member(rti as i32, (*root).all_result_relids)
+        {
             return;
         }
 
@@ -5010,9 +5040,16 @@ pub(crate) unsafe fn check_compressed_partition(rel_oid: pg_sys::Oid) -> pg_sys:
 
 /// ExecutorStart hook: block DML on compressed partitions.
 ///
-/// INSERT/UPDATE/DELETE on a compressed partition would silently produce
+/// INSERT/UPDATE/DELETE/MERGE on a compressed partition would silently produce
 /// incorrect results (writes go to the truncated heap, reads come from the
 /// companion table). This hook raises an error before execution begins.
+///
+/// The statement's `resultRelations` holds the target of every ModifyTable
+/// node, so the check also covers what is not the top-level command: MERGE
+/// (its own CmdType) and a data-modifying CTE under a SELECT or another DML
+/// (`WITH d AS (DELETE ... RETURNING ...) SELECT ...`). Neither was checked
+/// before (FB-0476) and both reached the executor, which failed on the missing
+/// ctid of the DeltaX scan with "attribute 1 of type ... has wrong type".
 #[pg_guard]
 pub unsafe extern "C-unwind" fn deltax_executor_start(
     query_desc: *mut pg_sys::QueryDesc,
@@ -5020,15 +5057,6 @@ pub unsafe extern "C-unwind" fn deltax_executor_start(
 ) {
     unsafe {
         let operation = (*query_desc).operation;
-
-        // Only check DML commands
-        if operation != pg_sys::CmdType::CMD_INSERT
-            && operation != pg_sys::CmdType::CMD_UPDATE
-            && operation != pg_sys::CmdType::CMD_DELETE
-        {
-            call_prev_executor_start(query_desc, eflags);
-            return;
-        }
 
         // Skip check when internal operations (e.g. decompress) set the bypass flag
         if DML_BYPASS.with(|flag| flag.get()) {
@@ -5041,6 +5069,24 @@ pub unsafe extern "C-unwind" fn deltax_executor_start(
             call_prev_executor_start(query_desc, eflags);
             return;
         }
+
+        // What the error says: the command, or "modify" when a data-modifying
+        // CTE is involved (the target may belong to another command than the
+        // top-level one). Anything else is not DML.
+        let op_name = if (*planned_stmt).hasModifyingCTE {
+            "modify"
+        } else {
+            match operation {
+                pg_sys::CmdType::CMD_INSERT => "INSERT into",
+                pg_sys::CmdType::CMD_UPDATE => "UPDATE",
+                pg_sys::CmdType::CMD_DELETE => "DELETE from",
+                pg_sys::CmdType::CMD_MERGE => "MERGE into",
+                _ => {
+                    call_prev_executor_start(query_desc, eflags);
+                    return;
+                }
+            }
+        };
 
         let result_relations = (*planned_stmt).resultRelations;
         if !result_relations.is_null() {
@@ -5064,12 +5110,6 @@ pub unsafe extern "C-unwind" fn deltax_executor_start(
                 let companion_oid = cached_companion_for_rel(relid);
 
                 if companion_oid != pg_sys::InvalidOid {
-                    let op_name = match operation {
-                        pg_sys::CmdType::CMD_INSERT => "INSERT into",
-                        pg_sys::CmdType::CMD_UPDATE => "UPDATE",
-                        pg_sys::CmdType::CMD_DELETE => "DELETE from",
-                        _ => "modify",
-                    };
                     let rel_name_ptr = pg_sys::get_rel_name(relid);
                     let rel_name = if rel_name_ptr.is_null() {
                         format!("OID {}", relid)

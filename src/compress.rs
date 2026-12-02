@@ -3533,11 +3533,10 @@ enum DecompCell {
 }
 
 fn decompress_partition_impl(client: &mut SpiClient, partition: &str) -> String {
-    // Bypass the DML-on-compressed check for the INSERT we are about to do
-    crate::scan::set_dml_bypass(true);
-    let result = decompress_partition_inner(client, partition);
-    crate::scan::set_dml_bypass(false);
-    result
+    // Bypass the DML-on-compressed check for the INSERT we are about to do;
+    // the guard puts it back even when the decompress fails.
+    let _bypass = crate::scan::DmlBypass::on();
+    decompress_partition_inner(client, partition)
 }
 
 fn decompress_partition_inner(client: &mut SpiClient, partition: &str) -> String {

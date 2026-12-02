@@ -5,6 +5,8 @@ mod catalog_privilege_tests;
 /// Installs a `set_rel_pathlist_hook` that detects compressed partitions
 /// and injects a `DeltaXDecompress` custom path/scan node.
 pub(crate) mod cost;
+#[cfg(any(test, feature = "pg_test"))]
+mod dml_guard_tests;
 pub(crate) mod exec;
 mod explain;
 mod hook;
@@ -63,9 +65,7 @@ pub fn invalidate_compressed_cache() {
     hook::invalidate_compressed_cache();
 }
 
-pub(crate) fn set_dml_bypass(bypass: bool) {
-    hook::set_dml_bypass(bypass);
-}
+pub(crate) use hook::DmlBypass;
 
 /// Look up the companion OID for a compressed partition's relation OID,
 /// or `InvalidOid` if it's not a pg_deltax-managed compressed table.

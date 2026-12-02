@@ -164,6 +164,7 @@ Current features include:
 ## Limitations
 
 - Compressed partitions are read-only. Writes are rejected; whole-partition operations (`DROP`, `TRUNCATE`) still work. If you need to update individual rows in an old partition, you must decompress, modify, and re-compress.
+  `UPDATE`, `DELETE`, `MERGE` and data-modifying CTEs (`WITH d AS (DELETE ... RETURNING ...) SELECT ...`) are rejected as soon as the plan can reach a compressed partition, with `decompress it first`. That includes a `MERGE` whose only action is `WHEN NOT MATCHED THEN INSERT` and whose `ON` clause does not exclude the compressed range by time: give it a time predicate on the partition key that leaves the compressed partitions out. A compressed table that the statement only reads (`UPDATE ... FROM`, `MERGE ... USING`) is not affected.
 - No continuous (auto-refreshed) materialized aggregates yet. It is on our roadmap.
 - No offloading of old partitions to S3. Data tiering is on our roadmap.
 - Postgres 17 and 18 only.
