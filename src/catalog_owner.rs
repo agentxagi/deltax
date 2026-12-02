@@ -26,6 +26,13 @@ thread_local! {
     static CATALOG_OWNER: Cell<Option<pg_sys::Oid>> = const { Cell::new(None) };
 }
 
+/// Forgets the cached owner, so that a test can make the next catalog read look
+/// it up again (the lookup is the first thing such a read does in a backend).
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn forget_owner() {
+    CATALOG_OWNER.with(|c| c.set(None));
+}
+
 fn catalog_owner() -> pg_sys::Oid {
     if let Some(owner) = CATALOG_OWNER.with(|c| c.get()) {
         return owner;

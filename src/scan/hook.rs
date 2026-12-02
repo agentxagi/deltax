@@ -198,9 +198,23 @@ unsafe fn get_meta_cols(parent_oid: pg_sys::Oid) -> Option<(String, Vec<String>)
     }
 }
 
-/// Set or clear the DML bypass flag for internal operations.
-pub(crate) fn set_dml_bypass(bypass: bool) {
-    DML_BYPASS.with(|flag| flag.set(bypass));
+/// Turns the DML guard off for the writes pg_deltax does itself (decompress,
+/// COPY into a compressed table) and puts the previous setting back on every
+/// exit, an error unwinding through the caller included. A flag left on after a
+/// failed decompress would let the next UPDATE on a compressed partition past
+/// the guard, onto the truncated heap.
+pub(crate) struct DmlBypass(bool);
+
+impl DmlBypass {
+    pub(crate) fn on() -> Self {
+        Self(DML_BYPASS.with(|flag| flag.replace(true)))
+    }
+}
+
+impl Drop for DmlBypass {
+    fn drop(&mut self) {
+        DML_BYPASS.with(|flag| flag.set(self.0));
+    }
 }
 
 /// Get the time column's attribute number for a deltatable parent table.
@@ -663,7 +677,7 @@ pub unsafe extern "C-unwind" fn deltax_set_rel_pathlist(
         // identity a ModifyTable needs (ctid, tableoid: ROWID_VAR in the plan);
         // a plan built on it trips the planner's own assertion in builds with
         // asserts and fails in the executor with "attribute 1 ... has wrong
-        // type" in the others (FB-0475). Leave the standard plan: the guard
+        // type" in the others (FB-0476). Leave the standard plan: the guard
         // then gives its refusal. A compressed table that is only read in the
         // same statement (UPDATE ... FROM, MERGE USING) is not a result
         // relation and keeps its DeltaX path.
@@ -5034,7 +5048,7 @@ pub(crate) unsafe fn check_compressed_partition(rel_oid: pg_sys::Oid) -> pg_sys:
 /// node, so the check also covers what is not the top-level command: MERGE
 /// (its own CmdType) and a data-modifying CTE under a SELECT or another DML
 /// (`WITH d AS (DELETE ... RETURNING ...) SELECT ...`). Neither was checked
-/// before (FB-0475) and both reached the executor, which failed on the missing
+/// before (FB-0476) and both reached the executor, which failed on the missing
 /// ctid of the DeltaX scan with "attribute 1 of type ... has wrong type".
 #[pg_guard]
 pub unsafe extern "C-unwind" fn deltax_executor_start(

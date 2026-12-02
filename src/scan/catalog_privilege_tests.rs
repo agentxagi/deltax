@@ -211,6 +211,39 @@ mod tests {
         }
     }
 
+    /// The owner lookup runs with the caller's search_path, before the identity
+    /// switch. Its operators are schema-qualified, so an operator planted ahead
+    /// of pg_catalog is never chosen to match the catalog row (the identity the
+    /// catalog reads then run as). The planted `=` on (name, name) records every
+    /// call; the lookup (forced by clearing the cached owner) must not call it,
+    /// must find the real owner, and a read of the compressed rows still answers.
+    #[pg_test]
+    fn the_owner_lookup_ignores_operators_planted_in_the_search_path() {
+        let _ = setup();
+        run("CREATE TABLE cat_planted (n integer)");
+        run("CREATE FUNCTION public.cat_planted_eq(name, name) RETURNS boolean LANGUAGE plpgsql
+             AS $f$ BEGIN INSERT INTO cat_planted VALUES (1); RETURN $1::text OPERATOR(pg_catalog.=) $2::text; END $f$");
+        run(
+            "CREATE OPERATOR public.= (LEFTARG = name, RIGHTARG = name, FUNCTION = public.cat_planted_eq)",
+        );
+        run("SET LOCAL search_path = public, pg_catalog");
+        crate::catalog_owner::forget_owner();
+        // `as_owner` starts by looking the owner up; as the owner itself (this
+        // session is a superuser) the closure then runs as before.
+        crate::catalog_owner::as_owner(|| ());
+        assert_eq!(
+            one_text("SELECT count(*)::text FROM cat_planted"),
+            "0",
+            "the planted operator was called by the owner lookup"
+        );
+        assert_eq!(
+            one_text(&format!(
+                "SELECT (SELECT count(*) FROM cat_events WHERE {RANGE})::text"
+            )),
+            "120"
+        );
+    }
+
     /// The catalog itself stays unreadable: not the table, not its sensitive
     /// columns, not through a join, not through the info functions that the
     /// owner needs, and the identity is the caller's again after a query.

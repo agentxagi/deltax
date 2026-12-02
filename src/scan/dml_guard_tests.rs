@@ -1,4 +1,4 @@
-//! DML on a compressed partition is refused whatever shape it takes (FB-0475,
+//! DML on a compressed partition is refused whatever shape it takes (FB-0476,
 //! independent review of FB-0474, 2026-12-02).
 //!
 //! The ExecutorStart guard looked at the top-level command only: INSERT,
@@ -93,6 +93,11 @@ mod tests {
             ("MERGE that matches nothing", "MERGE INTO dml_events t USING (SELECT 9999::bigint AS i) s ON t.id = s.i WHEN MATCHED THEN UPDATE SET amount = 0".into(), "cannot MERGE into compressed partition"),
             ("CTE DELETE ... RETURNING", "WITH d AS (DELETE FROM dml_events WHERE id = 5 RETURNING id) SELECT count(*) FROM d".into(), "cannot modify compressed partition"),
             ("CTE UPDATE ... RETURNING", "WITH u AS (UPDATE dml_events SET amount = 0 WHERE id = 5 RETURNING id) SELECT count(*) FROM u".into(), "cannot modify compressed partition"),
+            // Deliberate: the plan of a MERGE has the compressed partition among its result
+            // relations unless the ON clause excludes it by time, even when the only
+            // action is INSERT (which used to be let through). Give such a MERGE a time
+            // predicate in ON that leaves the compressed range out.
+            ("INSERT-only MERGE without a time predicate in ON", "MERGE INTO dml_events t USING (SELECT 9001::bigint AS i) s ON t.id = s.i WHEN NOT MATCHED THEN INSERT VALUES (9001, 'tb', '2025-01-16 07:00:00+00', 5)".into(), "cannot MERGE into compressed partition"),
             ("INSERT fed by a CTE DELETE", "WITH d AS (DELETE FROM dml_events WHERE id = 5 RETURNING id, tenant_id, created_at, amount) INSERT INTO dml_events SELECT id + 1000, tenant_id, created_at + interval '1 day', amount FROM d".into(), "cannot modify compressed partition"),
         ];
         for (label, sql, want) in cases {
@@ -109,6 +114,58 @@ mod tests {
             before,
             "the refused statements changed nothing"
         );
+    }
+
+    /// The guard is only switched off while pg_deltax writes on its own behalf.
+    /// A decompress that fails halfway must put it back: with it left off, the
+    /// next UPDATE on the compressed partition goes past the guard onto the
+    /// truncated heap and reports `UPDATE 0` instead of an error. Red before the
+    /// fix: the statements below answer "ok".
+    #[pg_test]
+    fn a_failed_decompress_does_not_leave_the_guard_off() {
+        let (compressed, _open) = setup();
+        let before = fingerprint();
+        // The compressed rows violate this CHECK, so the INSERT of the decompress fails.
+        run(&format!(
+            "ALTER TABLE {compressed} ADD CONSTRAINT dml_bad CHECK (amount < 0) NOT VALID"
+        ));
+        let failed = outcome(&format!(
+            "SELECT deltax.deltax_decompress_partition('{compressed}')"
+        ));
+        assert!(
+            failed.contains("check constraint"),
+            "the decompress was meant to fail on the CHECK, got: {failed}"
+        );
+        let cases: Vec<(&str, &str, &str)> = vec![
+            (
+                "UPDATE",
+                "UPDATE dml_events SET amount = 0 WHERE id = 5",
+                "cannot UPDATE compressed partition",
+            ),
+            (
+                "DELETE",
+                "DELETE FROM dml_events WHERE id = 5",
+                "cannot DELETE from compressed partition",
+            ),
+            (
+                "MERGE",
+                "MERGE INTO dml_events t USING (SELECT 5::bigint AS i) s ON t.id = s.i WHEN MATCHED THEN UPDATE SET amount = 0",
+                "cannot MERGE into compressed partition",
+            ),
+            (
+                "CTE DELETE",
+                "WITH d AS (DELETE FROM dml_events WHERE id = 5 RETURNING id) SELECT count(*) FROM d",
+                "cannot modify compressed partition",
+            ),
+        ];
+        for (label, sql, want) in cases {
+            let got = outcome(sql);
+            assert!(
+                got.starts_with(want),
+                "{label} after a failed decompress: wanted '{want} ...', got: {got}"
+            );
+        }
+        assert_eq!(fingerprint(), before, "nothing changed");
     }
 
     /// What was allowed stays allowed: the same shapes on a partition that is

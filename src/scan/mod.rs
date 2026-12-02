@@ -65,9 +65,7 @@ pub fn invalidate_compressed_cache() {
     hook::invalidate_compressed_cache();
 }
 
-pub(crate) fn set_dml_bypass(bypass: bool) {
-    hook::set_dml_bypass(bypass);
-}
+pub(crate) use hook::DmlBypass;
 
 /// Look up the companion OID for a compressed partition's relation OID,
 /// or `InvalidOid` if it's not a pg_deltax-managed compressed table.

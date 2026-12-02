@@ -790,14 +790,8 @@ fn handle_copy_from_deltax_compress(
     is_csv: bool,
 ) {
     // Bypass DML-on-compressed check for our companion table writes
-    crate::scan::set_dml_bypass(true);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        handle_copy_from_inner(copy_stmt, format_idx, is_csv);
-    }));
-    crate::scan::set_dml_bypass(false);
-    if let Err(e) = result {
-        std::panic::resume_unwind(e);
-    }
+    let _bypass = crate::scan::DmlBypass::on();
+    handle_copy_from_inner(copy_stmt, format_idx, is_csv);
 }
 
 /// Extract COPY TEXT options (DELIMITER, NULL, HEADER) from the PG options list.
