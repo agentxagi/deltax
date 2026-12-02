@@ -5058,6 +5058,13 @@ pub unsafe extern "C-unwind" fn deltax_executor_start(
     unsafe {
         let operation = (*query_desc).operation;
 
+        // EXPLAIN without ANALYZE plans the statement and runs nothing, so no
+        // row can reach a compressed partition: there is nothing to refuse.
+        if eflags & pg_sys::EXEC_FLAG_EXPLAIN_ONLY as c_int != 0 {
+            call_prev_executor_start(query_desc, eflags);
+            return;
+        }
+
         // Skip check when internal operations (e.g. decompress) set the bypass flag
         if DML_BYPASS.with(|flag| flag.get()) {
             call_prev_executor_start(query_desc, eflags);
