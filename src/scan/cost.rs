@@ -167,7 +167,7 @@ fn get_partition_stats(companion_oid: pg_sys::Oid) -> (i64, i64) {
     // deltatable's compressed-partition stats on the first miss avoids one SPI
     // round trip per partition on wide partitioned scans.
     let bulk_load_start = std::time::Instant::now();
-    let loaded = Spi::connect(|client| {
+    let loaded = crate::catalog_owner::connect(|client| {
         let rows = client
             .select(
                 "WITH target AS (
@@ -401,11 +401,13 @@ pub(super) fn get_column_ndistinct(
 
     // Retrieve the JSONB column as text and parse manually. This avoids
     // pulling in a JSON dependency just for a trivial `{string: int}` map.
-    let json_text = Spi::get_one_with_args::<String>(
-        "SELECT column_ndistinct::text FROM deltax.deltax_partition
-         WHERE table_name = $1 AND is_compressed = true",
-        &[partition_name.into()],
-    );
+    let json_text = crate::catalog_owner::as_owner(|| {
+        Spi::get_one_with_args::<String>(
+            "SELECT column_ndistinct::text FROM deltax.deltax_partition
+             WHERE table_name = $1 AND is_compressed = true",
+            &[partition_name.into()],
+        )
+    });
 
     if let Ok(Some(text)) = json_text {
         parse_ndistinct_json(&text, &mut result_map);
@@ -443,11 +445,13 @@ pub(crate) fn get_column_valmap(
     let mut result_map: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
 
-    let json_text = Spi::get_one_with_args::<String>(
-        "SELECT column_valmap::text FROM deltax.deltax_partition
-         WHERE table_name = $1 AND is_compressed = true",
-        &[partition_name.into()],
-    );
+    let json_text = crate::catalog_owner::as_owner(|| {
+        Spi::get_one_with_args::<String>(
+            "SELECT column_valmap::text FROM deltax.deltax_partition
+             WHERE table_name = $1 AND is_compressed = true",
+            &[partition_name.into()],
+        )
+    });
 
     if let Ok(Some(text)) = json_text {
         parse_valmap_json(&text, &mut result_map);
@@ -515,7 +519,7 @@ pub(crate) fn prewarm_partition_column_minmax(oids: &[pg_sys::Oid]) {
 
     let _profile = super::plan_profile::scope("cost_partition_minmax_bulk_load");
     let mut by_name: HashMap<String, PartitionMinmax> = HashMap::new();
-    let _ = Spi::connect(|client| -> Option<()> {
+    let _ = crate::catalog_owner::connect(|client| -> Option<()> {
         let rows = client
             .select(
                 "SELECT table_name, column_minmax::text \

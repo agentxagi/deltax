@@ -1077,7 +1077,7 @@ pub(super) fn load_metadata_cached(companion_oid: pg_sys::Oid) -> MetadataInfo {
             .to_string_lossy()
             .into_owned()
     };
-    let meta = pgrx::Spi::connect(|client| load_metadata(client, &companion_name));
+    let meta = crate::catalog_owner::connect(|client| load_metadata(client, &companion_name));
     METADATA_CACHE.with(|c| c.borrow_mut().insert(companion_oid, meta.clone()));
     meta
 }

@@ -12,6 +12,7 @@ extern crate pg_deltax_test_stubs as _;
 mod blob_cache;
 mod bloom;
 mod catalog;
+mod catalog_owner;
 mod compress;
 mod compression;
 mod copy;

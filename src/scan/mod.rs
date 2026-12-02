@@ -1,3 +1,5 @@
+#[cfg(any(test, feature = "pg_test"))]
+mod catalog_privilege_tests;
 /// Custom scan node for transparent querying of compressed partitions.
 ///
 /// Installs a `set_rel_pathlist_hook` that detects compressed partitions
