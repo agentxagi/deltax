@@ -11,6 +11,8 @@ pub(crate) mod json_extract;
 mod oracle_tests;
 mod path;
 mod plan_profile;
+#[cfg(any(test, feature = "pg_test"))]
+mod rls_tests;
 
 use pgrx::pg_sys;
 use std::sync::atomic::{AtomicPtr, Ordering};

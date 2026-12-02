@@ -809,6 +809,56 @@ pub unsafe extern "C-unwind" fn deltax_set_rel_pathlist(
     }
 }
 
+/// True when PostgreSQL applies row-level security (or any other security
+/// barrier qual) to a relation of this query level.
+///
+/// The policy of a table sits in `rte->securityQuals`; the planner turns it
+/// into restriction clauses of the relation (with a `security_level` below the
+/// user's quals), and the scan paths apply them as the scan's filter. The
+/// aggregate paths do not: `DeltaXCount`, `DeltaXMinMax` and `DeltaXAgg` read
+/// the WHERE clause from `parse->jointree->quals`, which is the user's
+/// predicate only, and answer from segment metadata or compressed data. Run
+/// by a role the policy binds, they counted the rows of every tenant (FB-0470).
+/// A query that has any such qual is handed back to PostgreSQL, whose plan
+/// applies the policy. A role the policy does not bind (superuser,
+/// BYPASSRLS, the owner of a table without FORCE) gets no security quals, so
+/// it keeps the fast paths.
+///
+/// `root->qual_security_level` is zero when no RTE of the query has
+/// securityQuals; the RTE and restriction-clause checks below cover a level
+/// that was not set when this hook runs.
+unsafe fn query_has_security_quals(root: *mut pg_sys::PlannerInfo) -> bool {
+    unsafe {
+        if (*root).qual_security_level > 0 {
+            return true;
+        }
+        let size = (*root).simple_rel_array_size;
+        for rti in 1..size {
+            if !(*root).simple_rte_array.is_null() {
+                let rte = *(*root).simple_rte_array.add(rti as usize);
+                if !rte.is_null() && !(*rte).securityQuals.is_null() {
+                    return true;
+                }
+            }
+            let rel = *(*root).simple_rel_array.add(rti as usize);
+            if rel.is_null() {
+                continue;
+            }
+            let bri = (*rel).baserestrictinfo;
+            if bri.is_null() {
+                continue;
+            }
+            for i in 0..(*bri).length {
+                let ri = pg_sys::list_nth(bri, i) as *const pg_sys::RestrictInfo;
+                if !ri.is_null() && (*ri).security_level > 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
 /// Unwrap a RelabelType node to get the inner expression.
 /// Extract the flat qual list (after `make_ands_implicit`) from the
 /// parse tree, falling back to `baserestrictinfo`. Returns null if
@@ -2085,6 +2135,12 @@ pub unsafe extern "C-unwind" fn deltax_create_upper_paths(
             return;
         }
         let _profile = super::plan_profile::scope("create_upper_paths");
+
+        // Row-level security: none of the aggregate paths below applies the
+        // policy (FB-0470). Plain PostgreSQL planning does.
+        if query_has_security_quals(root) {
+            return;
+        }
 
         let parse = (*root).parse;
 
