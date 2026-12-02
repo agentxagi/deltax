@@ -5,6 +5,8 @@ mod catalog_privilege_tests;
 /// Installs a `set_rel_pathlist_hook` that detects compressed partitions
 /// and injects a `DeltaXDecompress` custom path/scan node.
 pub(crate) mod cost;
+#[cfg(any(test, feature = "pg_test"))]
+mod dml_guard_tests;
 pub(crate) mod exec;
 mod explain;
 mod hook;

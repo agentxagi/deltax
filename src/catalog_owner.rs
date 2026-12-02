@@ -31,11 +31,15 @@ fn catalog_owner() -> pg_sys::Oid {
         return owner;
     }
     // pg_class and pg_namespace are readable by every role, and the lookup
-    // is by name: it needs no privilege on the deltax schema.
+    // is by name: it needs no privilege on the deltax schema. It runs with the
+    // caller's identity and search_path, hence the schema-qualified operators:
+    // an operator planted ahead of pg_catalog could otherwise pick the row, and
+    // so the identity the catalog reads then run as.
     let owner = pgrx::Spi::get_one::<pg_sys::Oid>(
         "SELECT c.relowner FROM pg_catalog.pg_class c \
-           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-          WHERE n.nspname = 'deltax' AND c.relname = 'deltax_partition'",
+           JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace \
+          WHERE n.nspname OPERATOR(pg_catalog.=) 'deltax' \
+            AND c.relname OPERATOR(pg_catalog.=) 'deltax_partition'",
     )
     .ok()
     .flatten()
