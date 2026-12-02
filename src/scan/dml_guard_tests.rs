@@ -116,26 +116,8 @@ mod tests {
         );
     }
 
-    /// The guard is only switched off while pg_deltax writes on its own behalf.
-    /// A decompress that fails halfway must put it back: with it left off, the
-    /// next UPDATE on the compressed partition goes past the guard onto the
-    /// truncated heap and reports `UPDATE 0` instead of an error. Red before the
-    /// fix: the statements below answer "ok".
-    #[pg_test]
-    fn a_failed_decompress_does_not_leave_the_guard_off() {
-        let (compressed, _open) = setup();
-        let before = fingerprint();
-        // The compressed rows violate this CHECK, so the INSERT of the decompress fails.
-        run(&format!(
-            "ALTER TABLE {compressed} ADD CONSTRAINT dml_bad CHECK (amount < 0) NOT VALID"
-        ));
-        let failed = outcome(&format!(
-            "SELECT deltax.deltax_decompress_partition('{compressed}')"
-        ));
-        assert!(
-            failed.contains("check constraint"),
-            "the decompress was meant to fail on the CHECK, got: {failed}"
-        );
+    /// The shapes that have to be refused on the compressed partition.
+    fn assert_guard_is_on(when: &str) {
         let cases: Vec<(&str, &str, &str)> = vec![
             (
                 "UPDATE",
@@ -162,7 +144,76 @@ mod tests {
             let got = outcome(sql);
             assert!(
                 got.starts_with(want),
-                "{label} after a failed decompress: wanted '{want} ...', got: {got}"
+                "{label} {when}: wanted '{want} ...', got: {got}"
+            );
+        }
+    }
+
+    /// The guard is only switched off while pg_deltax writes on its own behalf.
+    /// A decompress that fails halfway must put it back: with it left off, the
+    /// next UPDATE on the compressed partition goes past the guard onto the
+    /// truncated heap and reports `UPDATE 0` instead of an error. Red before the
+    /// fix: the statements below answer "ok".
+    #[pg_test]
+    fn a_failed_decompress_does_not_leave_the_guard_off() {
+        let (compressed, _open) = setup();
+        let before = fingerprint();
+        // The compressed rows violate this CHECK, so the INSERT of the decompress fails.
+        run(&format!(
+            "ALTER TABLE {compressed} ADD CONSTRAINT dml_bad CHECK (amount < 0) NOT VALID"
+        ));
+        let failed = outcome(&format!(
+            "SELECT deltax.deltax_decompress_partition('{compressed}')"
+        ));
+        assert!(
+            failed.contains("check constraint"),
+            "the decompress was meant to fail on the CHECK, got: {failed}"
+        );
+        assert_guard_is_on("after a failed decompress");
+        assert_eq!(fingerprint(), before, "nothing changed");
+    }
+
+    /// Same for the COPY ... FORMAT deltax_compress handler, which also switches
+    /// the guard off while it writes: a COPY that fails inside it (here, a target
+    /// that is not a deltax table) must leave the guard on.
+    #[pg_test]
+    fn a_failed_copy_does_not_leave_the_guard_off() {
+        let (_compressed, _open) = setup();
+        let before = fingerprint();
+        run("CREATE TABLE dml_plain (id bigint)");
+        let failed = outcome("COPY dml_plain FROM '/dev/null' WITH (FORMAT deltax_compress)");
+        assert!(
+            failed.contains("is not a deltax table"),
+            "the COPY was meant to fail inside the handler, got: {failed}"
+        );
+        assert_guard_is_on("after a failed COPY");
+        assert_eq!(fingerprint(), before, "nothing changed");
+    }
+
+    /// EXPLAIN without ANALYZE runs nothing, so it is not refused (it was not
+    /// for a MERGE before the guard looked at result relations); EXPLAIN ANALYZE
+    /// runs the statement and is.
+    #[pg_test]
+    fn explain_without_analyze_is_not_refused() {
+        let (_compressed, _open) = setup();
+        let before = fingerprint();
+        let shapes = [
+            "UPDATE dml_events SET amount = 0 WHERE id = 5",
+            "DELETE FROM dml_events WHERE id = 5",
+            "MERGE INTO dml_events t USING (SELECT 5::bigint AS i) s ON t.id = s.i WHEN MATCHED THEN UPDATE SET amount = 0",
+            "WITH d AS (DELETE FROM dml_events WHERE id = 5 RETURNING id) SELECT count(*) FROM d",
+        ];
+        for sql in shapes {
+            assert_eq!(
+                outcome(&format!("EXPLAIN (COSTS OFF) {sql}")),
+                "ok",
+                "EXPLAIN {sql}"
+            );
+            let analyzed = outcome(&format!("EXPLAIN (ANALYZE, COSTS OFF) {sql}"));
+            assert!(
+                analyzed.contains("compressed partition")
+                    && analyzed.ends_with("decompress it first"),
+                "EXPLAIN ANALYZE {sql}: got {analyzed}"
             );
         }
         assert_eq!(fingerprint(), before, "nothing changed");
