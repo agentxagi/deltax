@@ -164,7 +164,7 @@ unsafe fn get_meta_cols(parent_oid: pg_sys::Oid) -> Option<(String, Vec<String>)
             .to_string_lossy()
             .into_owned();
 
-        let result = Spi::connect(|client| {
+        let result = crate::catalog_owner::connect(|client| {
             let row = client
                 .select(
                     "SELECT time_column, coalesce(segment_by, ARRAY[]::text[]) \
@@ -1228,7 +1228,7 @@ unsafe fn partitions_contain_time_range(
         // Build an ANY($1) query to fetch all partition ranges in one
         // round trip.  TIMESTAMPTZ columns return i64 PG-epoch µs —
         // same unit we normalized `bounds` to.
-        let rows: Option<Vec<(i64, i64)>> = Spi::connect(|client| {
+        let rows: Option<Vec<(i64, i64)>> = crate::catalog_owner::connect(|client| {
             let names_array: Vec<&str> = part_names.iter().map(|s| s.as_str()).collect();
             let tuples = client
                 .select(

@@ -406,7 +406,7 @@ pub(crate) unsafe fn is_json_extract_safe_for_rel(rel_oid: pg_sys::Oid) -> bool 
     if rel_oid == pg_sys::InvalidOid {
         return true;
     }
-    pgrx::Spi::connect(|client| -> bool {
+    crate::catalog_owner::connect(|client| -> bool {
         // Find this rel's deltatable + classify whether rel_oid is the
         // parent or a partition. Then compute the relevant `compressed_at`
         // bound: MIN(compressed_at) across compressed partitions for parent,
@@ -471,7 +471,7 @@ unsafe fn load_extract_specs_for_rel(rel_oid: pg_sys::Oid) -> Vec<crate::compres
     if rel_oid == pg_sys::InvalidOid {
         return Vec::new();
     }
-    pgrx::Spi::connect(|client| -> Vec<crate::compress::ExtractSpec> {
+    crate::catalog_owner::connect(|client| -> Vec<crate::compress::ExtractSpec> {
         // Single SQL: resolve rel_oid via name to its containing deltatable,
         // matching either the parent table or a partition. Returns
         // json_extract from the deltatable.

@@ -340,7 +340,7 @@ struct AlterTarget {
 /// pg_deltax doesn't manage.
 unsafe fn lookup_target(rv: *mut pg_sys::RangeVar) -> Option<AlterTarget> {
     let (schema, table) = unsafe { resolve_rangevar(rv) }?;
-    pgrx::Spi::connect(|client| {
+    crate::catalog_owner::connect(|client| {
         let ht = match catalog::get_deltatable(client, &schema, &table)? {
             Some(ht) => ht,
             None => match catalog::get_partition_by_name(client, &schema, &table)? {
