@@ -16,7 +16,8 @@
 mod tests {
     use pgrx::prelude::*;
 
-    const RANGE: &str = "created_at >= '2025-01-15 00:00:00+00' AND created_at < '2025-01-16 00:00:00+00'";
+    const RANGE: &str =
+        "created_at >= '2025-01-15 00:00:00+00' AND created_at < '2025-01-16 00:00:00+00'";
 
     fn run(sql: &str) {
         Spi::run(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -82,7 +83,9 @@ mod tests {
                  segment_by => ARRAY['tenant_id'],
                  order_by => ARRAY['tenant_id', 'created_at'])");
         run("SET LOCAL pg_deltax.mock_now = '2025-01-20 00:00:00+00'");
-        run(&format!("SELECT deltax.deltax_compress_partition('{part}')"));
+        run(&format!(
+            "SELECT deltax.deltax_compress_partition('{part}')"
+        ));
         assert_eq!(
             one_text(&format!("SELECT count(*)::text FROM {part}")),
             "120",
@@ -145,7 +148,10 @@ mod tests {
             Some(t) => format!("AND tenant_id = '{t}'"),
             None => "AND false".to_string(),
         };
-        let q = q.replace("{W}", &w).replace(part, "rls_ref").replace("rls_events", "rls_ref");
+        let q = q
+            .replace("{W}", &w)
+            .replace(part, "rls_ref")
+            .replace("rls_events", "rls_ref");
         run("RESET ROLE");
         one_text(&q)
     }
@@ -186,18 +192,33 @@ mod tests {
     fn fast_paths_stay_for_roles_the_policy_does_not_bind() {
         let part = setup();
         let count_q = format!("SELECT count(*) FROM rls_events WHERE {RANGE}");
-        let agg_q = format!(
-            "SELECT tenant_id, count(*) FROM rls_events WHERE {RANGE} GROUP BY tenant_id"
-        );
-        let minmax_q = format!("SELECT min(created_at), max(created_at) FROM rls_events WHERE {RANGE}");
+        let agg_q =
+            format!("SELECT tenant_id, count(*) FROM rls_events WHERE {RANGE} GROUP BY tenant_id");
+        let minmax_q =
+            format!("SELECT min(created_at), max(created_at) FROM rls_events WHERE {RANGE}");
 
-        for (who, set_role) in [("superuser", ""), ("BYPASSRLS role", "SET LOCAL ROLE rls_bypass")] {
+        for (who, set_role) in [
+            ("superuser", ""),
+            ("BYPASSRLS role", "SET LOCAL ROLE rls_bypass"),
+        ] {
             if !set_role.is_empty() {
                 run(set_role);
             }
-            assert!(explain(&count_q).contains("DeltaXCount"), "{who}: {}", explain(&count_q));
-            assert!(explain(&minmax_q).contains("DeltaXMinMax"), "{who}: {}", explain(&minmax_q));
-            assert!(explain(&agg_q).contains("DeltaXAgg"), "{who}: {}", explain(&agg_q));
+            assert!(
+                explain(&count_q).contains("DeltaXCount"),
+                "{who}: {}",
+                explain(&count_q)
+            );
+            assert!(
+                explain(&minmax_q).contains("DeltaXMinMax"),
+                "{who}: {}",
+                explain(&minmax_q)
+            );
+            assert!(
+                explain(&agg_q).contains("DeltaXAgg"),
+                "{who}: {}",
+                explain(&agg_q)
+            );
             assert_eq!(
                 one_text(&format!("SELECT count(*)::text FROM {part} WHERE {RANGE}")),
                 "120",
@@ -208,12 +229,22 @@ mod tests {
 
         run("SET LOCAL ROLE rls_app");
         run("SET LOCAL app.current_tenant_id = 'tb'");
-        for (label, q) in [("count", &count_q), ("min/max", &minmax_q), ("group by", &agg_q)] {
+        for (label, q) in [
+            ("count", &count_q),
+            ("min/max", &minmax_q),
+            ("group by", &agg_q),
+        ] {
             let plan = explain(q);
             for fast in ["DeltaXCount", "DeltaXMinMax", "DeltaXAgg"] {
-                assert!(!plan.contains(fast), "{label} for the bound role must not use {fast}:\n{plan}");
+                assert!(
+                    !plan.contains(fast),
+                    "{label} for the bound role must not use {fast}:\n{plan}"
+                );
             }
-            assert!(plan.contains("DeltaX"), "{label} still scans the compressed data:\n{plan}");
+            assert!(
+                plan.contains("DeltaX"),
+                "{label} still scans the compressed data:\n{plan}"
+            );
         }
         run("RESET ROLE");
     }
