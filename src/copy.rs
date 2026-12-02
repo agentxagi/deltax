@@ -1191,7 +1191,13 @@ fn parse_lines_worker(
                 line: line_number,
             });
         };
-        let time_usec = crate::timeparse::parse_timestamp_to_usec(time_str);
+        let time_usec = crate::timeparse::parse_timestamp_checked(time_str).map_err(|e| {
+            crate::copyparse::ParseError {
+                message: e.message(time_str, TIME_COLUMN_TYPE),
+                column: time_col_index,
+                line: line_number,
+            }
+        })?;
 
         let part_idx = match find_partition(range_starts, range_ends, time_usec) {
             Some(idx) => idx,
@@ -1540,7 +1546,8 @@ fn handle_trailing_line(
     let time_str = std::str::from_utf8(time_raw).unwrap_or_else(|_| {
         pgrx::error!("pg_deltax: invalid UTF-8 in time column");
     });
-    let time_usec = crate::timeparse::parse_timestamp_to_usec(time_str);
+    let time_usec = crate::timeparse::parse_timestamp_checked(time_str)
+        .unwrap_or_else(|e| raise_time_column_error(e, time_str, line_number));
 
     let part_idx = match find_partition(range_starts, range_ends, time_usec) {
         Some(idx) => idx,
@@ -1763,7 +1770,10 @@ fn handle_copy_from_file_sequential(
                         line_reader.line_number
                     );
                 };
-                let time_usec = crate::timeparse::parse_timestamp_to_usec(time_str);
+                let time_usec =
+                    crate::timeparse::parse_timestamp_checked(time_str).unwrap_or_else(|e| {
+                        raise_time_column_error(e, time_str, line_reader.line_number)
+                    });
 
                 let part_idx = match find_partition(range_starts, range_ends, time_usec) {
                     Some(idx) => idx,
@@ -1998,7 +2008,8 @@ fn handle_copy_from_legacy(
                 );
             })
         };
-        let time_usec = crate::timeparse::parse_timestamp_to_usec(time_str);
+        let time_usec = crate::timeparse::parse_timestamp_checked(time_str)
+            .unwrap_or_else(|e| raise_time_column_error(e, time_str, line_number));
 
         let part_idx = match find_partition(range_starts, range_ends, time_usec) {
             Some(idx) => idx,
@@ -3198,6 +3209,27 @@ fn finalize_and_insert_valbitmap(
         }
     }
     (valmap, valcounts)
+}
+
+/// The partition column's type as PostgreSQL spells it in an input-syntax
+/// error; the COPY handler does not carry the column kind to these sites.
+const TIME_COLUMN_TYPE: &str = "timestamp with time zone";
+
+/// A time-column text PostgreSQL would refuse (FB-0480), raised with the message its
+/// own COPY gives (`date/time field value out of range: "..."`, `invalid input syntax
+/// for type ...`, `time zone displacement out of range`), like every other error of
+/// this handler (`pg_deltax: ...`, no SQLSTATE of its own). It used to be stored as
+/// whatever the date arithmetic made of it.
+fn raise_time_column_error(
+    e: crate::timeparse::TimestampError,
+    time_str: &str,
+    line_number: u64,
+) -> ! {
+    pgrx::error!(
+        "pg_deltax: time column at line {}: {}",
+        line_number,
+        e.message(time_str, TIME_COLUMN_TYPE)
+    )
 }
 
 /// Binary search for partition by time value.

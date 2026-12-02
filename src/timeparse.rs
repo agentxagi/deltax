@@ -3,41 +3,196 @@
 //! Replaces SPI round-trips to PostgreSQL for converting between text
 //! representations and Unix-epoch microseconds.
 
-/// Parse a PostgreSQL text-format timestamp/date to Unix epoch microseconds.
+/// Why a timestamp text was refused (FB-0480). The wording follows PostgreSQL's own
+/// input functions, which the COPY handler used to disagree with: a value like
+/// `2026-13-45 99:99:99` was stored as whatever the arithmetic made of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimestampError {
+    /// Not the shape this parser reads: `invalid input syntax for type ...`.
+    Syntax,
+    /// A field outside its range (month 13, day 45, hour 99, 30 February):
+    /// `date/time field value out of range`.
+    OutOfRange,
+    /// A zone offset outside +-15:59: `time zone displacement out of range`.
+    TimeZoneOutOfRange,
+}
+
+impl TimestampError {
+    /// The error text PostgreSQL gives the same input. `type_name` is the
+    /// column's type as PostgreSQL spells it ("timestamp with time zone").
+    pub fn message(self, input: &str, type_name: &str) -> String {
+        match self {
+            TimestampError::Syntax => {
+                format!("invalid input syntax for type {type_name}: \"{input}\"")
+            }
+            TimestampError::OutOfRange => {
+                format!("date/time field value out of range: \"{input}\"")
+            }
+            TimestampError::TimeZoneOutOfRange => {
+                format!("time zone displacement out of range: \"{input}\"")
+            }
+        }
+    }
+}
+
+/// Parse a PostgreSQL text-format timestamp/date to Unix epoch microseconds,
+/// refusing what PostgreSQL's own input function refuses.
 ///
 /// Supported formats:
 /// - `"2013-07-15 10:23:45"`         — timestamp without tz (treated as UTC)
 /// - `"2013-07-15 10:23:45.123456"`  — with fractional seconds
 /// - `"2013-07-15 10:23:45+00"`      — timestamptz (offset hours)
-/// - `"2013-07-15 10:23:45+03:30"`   — timestamptz (offset hours:minutes)
+/// - `"2013-07-15 10:23:45+03:30"`   — timestamptz (offset hours:minutes, or `+0330`)
+/// - `"2013-07-15T10:23:45Z"`        — ISO 8601 with `Z` (also `UTC` / `GMT`)
 /// - `"2013-07-15"`                  — date only (midnight UTC)
-pub fn parse_timestamp_to_usec(s: &str) -> i64 {
+///
+/// Validated as PostgreSQL does: year 1..=9999, month 1..=12, day within the
+/// month (leap years included), hour <= 24 (24 only as 24:00:00), minute <= 59,
+/// second <= 60, zone offset <= 15:59. Anything else the parser does not read
+/// (another date layout, `infinity`, a named zone, trailing text) is a syntax
+/// error, never a guess.
+pub fn parse_timestamp_checked(s: &str) -> Result<i64, TimestampError> {
     let s = s.trim();
+    let b = s.as_bytes();
 
-    // Split on space or 'T' to separate date from time+tz (ISO 8601 uses 'T')
-    let split_pos = s.find(' ').or_else(|| {
-        // Only treat 'T' as separator if it's at position 10 (after YYYY-MM-DD)
-        if s.len() > 10 && s.as_bytes()[10] == b'T' {
-            Some(10)
-        } else {
-            None
-        }
-    });
-    let (date_part, time_tz) = match split_pos {
-        Some(pos) => (&s[..pos], Some(&s[pos + 1..])),
-        None => (s, None),
-    };
-
-    // Parse YYYY-MM-DD
-    let (year, month, day) = parse_date_part(date_part);
+    // YYYY-MM-DD
+    if b.len() < 10
+        || !all_digits(&b[..4])
+        || b[4] != b'-'
+        || !all_digits(&b[5..7])
+        || b[7] != b'-'
+        || !all_digits(&b[8..10])
+    {
+        return Err(TimestampError::Syntax);
+    }
+    let year = parse_int_fast(&b[..4]) as i32;
+    let month = parse_int_fast(&b[5..7]);
+    let day = parse_int_fast(&b[8..10]);
+    if year < 1 || !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
+        return Err(TimestampError::OutOfRange);
+    }
     let days = date_to_epoch_days(year, month, day);
+    let date_usec = days * 86_400 * 1_000_000;
 
-    let (time_usec, tz_offset_usec) = match time_tz {
-        Some(t) => parse_time_and_tz(t),
-        None => (0i64, 0i64),
+    let rest = &b[10..];
+    if rest.is_empty() {
+        return Ok(date_usec);
+    }
+    // ISO 8601 uses 'T'; PostgreSQL's own output uses a space.
+    if rest[0] != b' ' && rest[0] != b'T' {
+        return Err(TimestampError::Syntax);
+    }
+    let (time_usec, tz_offset_usec) = parse_time_and_tz_checked(&rest[1..])?;
+    Ok(date_usec + time_usec - tz_offset_usec)
+}
+
+fn all_digits(b: &[u8]) -> bool {
+    b.iter().all(|c| c.is_ascii_digit())
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ => {
+            if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) {
+                29
+            } else {
+                28
+            }
+        }
+    }
+}
+
+/// `HH:MM:SS[.f+]` followed by an optional zone (`Z`, `UTC`, `GMT`, `+HH`,
+/// `+HH:MM`, `+HHMM`, `+HH:MM:SS`, optionally after spaces). Returns
+/// (microseconds since midnight, zone offset in microseconds).
+fn parse_time_and_tz_checked(t: &[u8]) -> Result<(i64, i64), TimestampError> {
+    if t.len() < 8
+        || !all_digits(&t[..2])
+        || t[2] != b':'
+        || !all_digits(&t[3..5])
+        || t[5] != b':'
+        || !all_digits(&t[6..8])
+    {
+        return Err(TimestampError::Syntax);
+    }
+    let hours = parse_int_fast(&t[..2]) as i64;
+    let minutes = parse_int_fast(&t[3..5]) as i64;
+    let seconds = parse_int_fast(&t[6..8]) as i64;
+
+    let mut i = 8;
+    let mut frac_usec = 0i64;
+    if t.get(i) == Some(&b'.') {
+        i += 1;
+        let start = i;
+        while i < t.len() && t[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start {
+            return Err(TimestampError::Syntax);
+        }
+        frac_usec = parse_fractional_usec(&t[start..i]);
+    }
+
+    if hours > 24 || minutes > 59 || seconds > 60 {
+        return Err(TimestampError::OutOfRange);
+    }
+    let time_usec = hours * 3_600_000_000 + minutes * 60_000_000 + seconds * 1_000_000 + frac_usec;
+    // 24:00:00 is the end of the day; nothing may follow it.
+    if time_usec > 86_400_000_000 {
+        return Err(TimestampError::OutOfRange);
+    }
+
+    let mut rest = &t[i..];
+    while rest.first() == Some(&b' ') {
+        rest = &rest[1..];
+    }
+    if rest.is_empty() {
+        return Ok((time_usec, 0));
+    }
+    if matches!(rest, b"Z" | b"z" | b"UTC" | b"GMT") {
+        return Ok((time_usec, 0));
+    }
+    let sign: i64 = match rest[0] {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return Err(TimestampError::Syntax),
     };
+    let z = &rest[1..];
+    // HH, HH:MM, HHMM, HH:MM:SS
+    let (zh, zm, zs) = match z.len() {
+        2 if all_digits(z) => (&z[..2], &b"00"[..], &b"00"[..]),
+        4 if all_digits(z) => (&z[..2], &z[2..4], &b"00"[..]),
+        5 if all_digits(&z[..2]) && z[2] == b':' && all_digits(&z[3..5]) => {
+            (&z[..2], &z[3..5], &b"00"[..])
+        }
+        8 if all_digits(&z[..2])
+            && z[2] == b':'
+            && all_digits(&z[3..5])
+            && z[5] == b':'
+            && all_digits(&z[6..8]) =>
+        {
+            (&z[..2], &z[3..5], &z[6..8])
+        }
+        _ => return Err(TimestampError::Syntax),
+    };
+    let (zh, zm, zs) = (
+        parse_int_fast(zh) as i64,
+        parse_int_fast(zm) as i64,
+        parse_int_fast(zs) as i64,
+    );
+    if zh > 15 || zm > 59 || zs > 59 {
+        return Err(TimestampError::TimeZoneOutOfRange);
+    }
+    let offset = sign * (zh * 3_600_000_000 + zm * 60_000_000 + zs * 1_000_000);
+    Ok((time_usec, offset))
+}
 
-    days * 86_400 * 1_000_000 + time_usec - tz_offset_usec
+/// Test-only convenience: the value of a text that is meant to be valid.
+#[cfg(any(test, feature = "pg_test"))]
+pub fn parse_timestamp_to_usec(s: &str) -> i64 {
+    parse_timestamp_checked(s).unwrap_or_else(|e| panic!("{}", e.message(s, "timestamp")))
 }
 
 /// Format Unix epoch microseconds as `"YYYY-MM-DD HH:MM:SS[.ffffff]+00"`.
@@ -108,68 +263,6 @@ pub fn usec_to_date_string(usec: i64) -> String {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-fn parse_date_part(s: &str) -> (i32, u32, u32) {
-    // YYYY-MM-DD
-    let bytes = s.as_bytes();
-    debug_assert!(bytes.len() >= 10);
-
-    let year = parse_int_fast(&bytes[..4]) as i32;
-    let month = parse_int_fast(&bytes[5..7]);
-    let day = parse_int_fast(&bytes[8..10]);
-    (year, month, day)
-}
-
-/// Parse time portion and optional timezone offset.
-/// Returns (time_usec, tz_offset_usec).
-fn parse_time_and_tz(s: &str) -> (i64, i64) {
-    // Find timezone offset start: look for +/- after the time portion
-    // Time is at least HH:MM:SS (8 chars), tz offset starts at +/- after that
-    let (time_str, tz_str) = find_tz_split(s);
-
-    let time_usec = parse_time_part(time_str);
-    let tz_offset_usec = match tz_str {
-        Some(tz) => parse_tz_offset(tz),
-        None => 0,
-    };
-
-    (time_usec, tz_offset_usec)
-}
-
-/// Split time string into (time, optional_tz).
-fn find_tz_split(s: &str) -> (&str, Option<&str>) {
-    let bytes = s.as_bytes();
-    // Skip past HH:MM:SS (8 chars minimum) then look for +/-
-    let mut i = 8;
-    // Skip fractional seconds (.xxxxxx)
-    if i < bytes.len() && bytes[i] == b'.' {
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-    }
-    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-        (&s[..i], Some(&s[i..]))
-    } else {
-        (s, None)
-    }
-}
-
-/// Parse `HH:MM:SS[.ffffff]` to microseconds since midnight.
-fn parse_time_part(s: &str) -> i64 {
-    let bytes = s.as_bytes();
-    let hours = parse_int_fast(&bytes[..2]) as i64;
-    let minutes = parse_int_fast(&bytes[3..5]) as i64;
-    let seconds = parse_int_fast(&bytes[6..8]) as i64;
-
-    let frac_usec = if bytes.len() > 8 && bytes[8] == b'.' {
-        parse_fractional_usec(&bytes[9..])
-    } else {
-        0i64
-    };
-
-    hours * 3_600_000_000 + minutes * 60_000_000 + seconds * 1_000_000 + frac_usec
-}
-
 /// Parse fractional seconds digits into microseconds.
 /// Input is the digits after the decimal point (up to 6 significant).
 fn parse_fractional_usec(digits: &[u8]) -> i64 {
@@ -182,25 +275,6 @@ fn parse_fractional_usec(digits: &[u8]) -> i64 {
         result = result * 10 + (d - b'0') as i64;
     }
     result
-}
-
-/// Parse timezone offset `[+-]HH` or `[+-]HH:MM` to microseconds.
-fn parse_tz_offset(s: &str) -> i64 {
-    let bytes = s.as_bytes();
-    let sign: i64 = if bytes[0] == b'-' { -1 } else { 1 };
-    let rest = &bytes[1..];
-
-    let hours = parse_int_fast(&rest[..2]) as i64;
-    let minutes = if rest.len() >= 5 && rest[2] == b':' {
-        parse_int_fast(&rest[3..5]) as i64
-    } else if rest.len() >= 4 && rest[2] != b':' {
-        // +0530 format (no colon)
-        parse_int_fast(&rest[2..4]) as i64
-    } else {
-        0
-    };
-
-    sign * (hours * 3_600_000_000 + minutes * 60_000_000)
 }
 
 /// Fast integer parse from ASCII digit bytes (no bounds checking beyond debug).
@@ -319,6 +393,140 @@ mod tests {
         let usec = parse_timestamp_to_usec("2024-02-29 12:00:00");
         // 2024-02-29 12:00:00 UTC = 1709208000 seconds
         assert_eq!(usec, 1_709_208_000_000_000);
+    }
+
+    // FB-0480: the checked parser refuses what PostgreSQL's input functions refuse.
+
+    #[test]
+    fn checked_refuses_fields_out_of_range() {
+        for bad in [
+            "2026-13-45 99:99:99",
+            "2026-13-01",
+            "2026-00-10",
+            "2026-09-31",
+            "2026-09-00",
+            "2026-02-30",
+            "2025-02-29",
+            "1900-02-29", // a century that is not a leap year
+            "0000-01-01",
+            "2026-09-05 25:00:00",
+            "2026-09-05 24:00:01",
+            "2026-09-05 24:30:00",
+            "2026-09-05 10:60:00",
+            "2026-09-05 10:00:61",
+        ] {
+            assert_eq!(
+                parse_timestamp_checked(bad),
+                Err(TimestampError::OutOfRange),
+                "{bad}"
+            );
+        }
+        for bad in [
+            "2026-09-05 10:00:00+16",
+            "2026-09-05 10:00:00-15:60",
+            "2026-09-05 10:00:00+10:30:60",
+        ] {
+            assert_eq!(
+                parse_timestamp_checked(bad),
+                Err(TimestampError::TimeZoneOutOfRange),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn checked_refuses_text_it_does_not_read() {
+        for bad in [
+            "",
+            "NOT-A-TIMESTAMP",
+            "infinity",
+            "-infinity",
+            "2026/09/05 10:00:00",
+            "26-09-05 10:00:00",
+            "2026-09-05x",
+            "2026-09-05 10:00",
+            "2026-09-05 10:00:00.",
+            "2026-09-05 10:00:00 America/Sao_Paulo",
+            "2026-09-05 10:00:00+3",
+            "2026-09-05 10:00:00+03:3",
+            "2026-09-05 10:00:00Zx",
+            "2026-09-05 1x:00:00",
+        ] {
+            assert_eq!(
+                parse_timestamp_checked(bad),
+                Err(TimestampError::Syntax),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn checked_reads_what_postgres_prints_and_what_it_accepts() {
+        let base = 1_373_883_825_000_000; // 2013-07-15 10:23:45 UTC
+        assert_eq!(parse_timestamp_checked("2013-07-15 10:23:45"), Ok(base));
+        assert_eq!(parse_timestamp_checked("  2013-07-15 10:23:45  "), Ok(base));
+        assert_eq!(parse_timestamp_checked("2013-07-15T10:23:45Z"), Ok(base));
+        assert_eq!(parse_timestamp_checked("2013-07-15 10:23:45 UTC"), Ok(base));
+        assert_eq!(parse_timestamp_checked("2013-07-15 10:23:45+00"), Ok(base));
+        assert_eq!(
+            parse_timestamp_checked("2013-07-15 10:23:45 +03"),
+            Ok(base - 3 * 3_600_000_000)
+        );
+        assert_eq!(
+            parse_timestamp_checked("2013-07-15 10:23:45+0530"),
+            Ok(base - 19_800_000_000)
+        );
+        assert_eq!(
+            parse_timestamp_checked("2013-07-15 10:23:45-03:30"),
+            Ok(base + 12_600_000_000)
+        );
+        assert_eq!(
+            parse_timestamp_checked("2013-07-15 10:23:45+15:59"),
+            Ok(base - 57_540_000_000)
+        );
+        // fractional digits beyond a microsecond are cut, as before
+        assert_eq!(
+            parse_timestamp_checked("2013-07-15 10:23:45.1234567"),
+            Ok(base + 123_456)
+        );
+        // 24:00:00 is the end of the day; :60 is the leap second PostgreSQL carries over
+        assert_eq!(
+            parse_timestamp_checked("2013-07-15 24:00:00"),
+            Ok(1_373_846_400_000_000 + 86_400_000_000)
+        );
+        assert_eq!(
+            parse_timestamp_checked("2013-07-15 23:59:60"),
+            Ok(1_373_846_400_000_000 + 86_400_000_000)
+        );
+        // leap days
+        assert_eq!(
+            parse_timestamp_checked("2000-02-29"),
+            Ok(951_782_400_000_000)
+        );
+        assert_eq!(
+            parse_timestamp_checked("2024-02-29 12:00:00"),
+            Ok(1_709_208_000_000_000)
+        );
+        assert_eq!(
+            parse_timestamp_checked("9999-12-31 23:59:59"),
+            Ok(253_402_300_799_000_000)
+        );
+    }
+
+    #[test]
+    fn the_message_is_the_one_postgres_gives() {
+        assert_eq!(
+            TimestampError::OutOfRange.message("2026-13-45 99:99:99", "timestamp"),
+            "date/time field value out of range: \"2026-13-45 99:99:99\""
+        );
+        assert_eq!(
+            TimestampError::Syntax.message("infinity", "timestamp with time zone"),
+            "invalid input syntax for type timestamp with time zone: \"infinity\""
+        );
+        assert_eq!(
+            TimestampError::TimeZoneOutOfRange.message("2026-09-05 10:00:00+16", "date"),
+            "time zone displacement out of range: \"2026-09-05 10:00:00+16\""
+        );
     }
 
     #[test]

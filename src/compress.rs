@@ -340,15 +340,12 @@ fn push_extracted_leaf(
             TypedColumn::Int64(vec),
             serde_json::Value::String(s),
         ) => {
-            // PG-format timestamp text. Best-effort parse; NULL on miss.
-            // Wrap parse_timestamp_to_usec which currently doesn't return Result —
-            // catch panics from malformed inputs and treat as NULL.
-            let parsed = std::panic::catch_unwind(|| crate::timeparse::parse_timestamp_to_usec(s));
-            vec.push(parsed.ok());
+            // PG-format timestamp text. Best-effort parse; NULL on miss (FB-0480: a
+            // value PostgreSQL would refuse is a miss, not whatever the arithmetic makes of it).
+            vec.push(crate::timeparse::parse_timestamp_checked(s).ok());
         }
         (ColumnKind::Date, TypedColumn::Int64(vec), serde_json::Value::String(s)) => {
-            let parsed = std::panic::catch_unwind(|| crate::timeparse::parse_timestamp_to_usec(s));
-            vec.push(parsed.ok());
+            vec.push(crate::timeparse::parse_timestamp_checked(s).ok());
         }
         // Anything else: type mismatch -> NULL.
         (_, typed_col, _) => {

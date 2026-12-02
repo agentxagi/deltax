@@ -438,6 +438,30 @@ pub(crate) fn unescape_field_always(raw: &[u8]) -> String {
     unescape_bytes(raw)
 }
 
+/// A timestamp/date text as epoch microseconds, refused the way PostgreSQL's own
+/// COPY refuses it (FB-0480): `date/time field value out of range` for
+/// `2026-13-45 99:99:99`, `invalid input syntax for type ...` for a shape the
+/// parser does not read. It used to store whatever the arithmetic made of it.
+fn timestamp_value(
+    s: &str,
+    kind: ColumnKind,
+    col_idx: usize,
+    line_number: u64,
+) -> Result<i64, ParseError> {
+    timeparse::parse_timestamp_checked(s).map_err(|e| ParseError {
+        message: e.message(
+            s,
+            match kind {
+                ColumnKind::Date => "date",
+                ColumnKind::Timestamp => "timestamp",
+                _ => "timestamp with time zone",
+            },
+        ),
+        column: col_idx,
+        line: line_number,
+    })
+}
+
 /// Parse a `&str` value and append to typed column (no allocation for the input).
 fn parse_str_and_append(
     s: &str,
@@ -514,14 +538,14 @@ fn parse_str_and_append(
             Ok(())
         }
         ColumnKind::Timestamp | ColumnKind::TimestampTz => {
-            let usec = timeparse::parse_timestamp_to_usec(s);
+            let usec = timestamp_value(s, kind, col_idx, line_number)?;
             if let TypedColumn::Int64(vec) = typed_col {
                 vec.push(Some(usec));
             }
             Ok(())
         }
         ColumnKind::Date => {
-            let usec = timeparse::parse_timestamp_to_usec(s);
+            let usec = timestamp_value(s, kind, col_idx, line_number)?;
             if let TypedColumn::Int64(vec) = typed_col {
                 vec.push(Some(usec));
             }
@@ -646,14 +670,14 @@ pub fn parse_and_append(
                 Ok(())
             }
             ColumnKind::Timestamp | ColumnKind::TimestampTz => {
-                let usec = timeparse::parse_timestamp_to_usec(s);
+                let usec = timestamp_value(s, kind, col_idx, line_number)?;
                 if let TypedColumn::Int64(vec) = typed_col {
                     vec.push(Some(usec));
                 }
                 Ok(())
             }
             ColumnKind::Date => {
-                let usec = timeparse::parse_timestamp_to_usec(s);
+                let usec = timestamp_value(s, kind, col_idx, line_number)?;
                 if let TypedColumn::Int64(vec) = typed_col {
                     vec.push(Some(usec));
                 }

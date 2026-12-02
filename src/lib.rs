@@ -16,6 +16,8 @@ mod catalog_owner;
 mod compress;
 mod compression;
 mod copy;
+#[cfg(any(test, feature = "pg_test"))]
+mod copy_timestamp_tests;
 mod copyparquet;
 mod copyparse;
 mod ddl;
