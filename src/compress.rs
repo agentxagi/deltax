@@ -336,16 +336,14 @@ fn push_extracted_leaf(
             vec.push(Some(*b));
         }
         (
-            ColumnKind::Timestamp | ColumnKind::TimestampTz,
+            kind @ (ColumnKind::Timestamp | ColumnKind::TimestampTz | ColumnKind::Date),
             TypedColumn::Int64(vec),
             serde_json::Value::String(s),
         ) => {
             // PG-format timestamp text. Best-effort parse; NULL on miss (FB-0480: a
-            // value PostgreSQL would refuse is a miss, not whatever the arithmetic makes of it).
-            vec.push(crate::timeparse::parse_timestamp_checked(s).ok());
-        }
-        (ColumnKind::Date, TypedColumn::Int64(vec), serde_json::Value::String(s)) => {
-            vec.push(crate::timeparse::parse_timestamp_checked(s).ok());
+            // value PostgreSQL would refuse is a miss, not whatever the arithmetic makes of it),
+            // read as the column's type reads it (the zone applies to timestamptz only).
+            vec.push(crate::copyparse::parse_time_value(s, kind).ok());
         }
         // Anything else: type mismatch -> NULL.
         (_, typed_col, _) => {
